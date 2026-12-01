@@ -3,12 +3,13 @@ from __future__ import annotations
 import logging
 import copy
 import time
+from bisect import bisect_right
 from datetime import datetime
 from pathlib import Path
 
 import cv2
 import numpy as np
-from PySide6.QtCore import Qt, QTimer, QSize
+from PySide6.QtCore import QEvent, Qt, QTimer, QSize
 from PySide6.QtGui import QFont, QFontDatabase, QImage, QPixmap
 from PySide6.QtCore import QThread, Signal
 from PySide6.QtWidgets import (
@@ -245,6 +246,10 @@ class MainWindow(QMainWindow):
         self._timeline: VideoTimeline | None = None
         self._analysis_thread: _VideoAnalysisThread | None = None
         self._selected_video_race = 0
+        self._review_follow_suspended_until = 0.0
+        self._timeline_follow_times: list[float] = []
+        self._timeline_follow_rows: list[int] = []
+        self._rendered_names_signature = None
         self._position_reader = HudPositionReader()
         self._coin_reader = HudCoinReader()
         self._lap_reader = HudLapReader()
@@ -263,6 +268,14 @@ class MainWindow(QMainWindow):
         self._live_timer.start(_FRAME_INTERVAL_MS)
         if initial_video:
             self.open_video(initial_video)
+
+    def eventFilter(self, watched, event) -> bool:
+        if (watched in getattr(self, "_review_interaction_widgets", ())
+                and event.type() in (QEvent.Type.Wheel, QEvent.Type.MouseButtonPress,
+                                     QEvent.Type.MouseButtonDblClick, QEvent.Type.KeyPress,
+                                     QEvent.Type.TouchBegin)):
+            self._review_follow_suspended_until = time.monotonic() + 5
+        return super().eventFilter(watched, event)
 
     # ------------------------------------------------------------------
     # UI construction
@@ -467,6 +480,14 @@ class MainWindow(QMainWindow):
         self._names_list = QListWidget()
         names_layout.addWidget(self._names_list)
         details_layout.addWidget(self._names_group, stretch=1)
+        self._review_interaction_widgets = (
+            self._timeline_list, self._timeline_list.viewport(),
+            self._timeline_list.verticalScrollBar(),
+            self._names_list, self._names_list.viewport(),
+            self._names_list.verticalScrollBar(),
+        )
+        for widget in self._review_interaction_widgets:
+            widget.installEventFilter(self)
         content.addWidget(self._review_details)
         outer.addLayout(content, stretch=1)
 
@@ -556,6 +577,10 @@ class MainWindow(QMainWindow):
         self._timeline = VideoTimeline.load(path, self._capture.duration)
         self._rendered_timeline_entries = None
         self._rendered_timeline_source = None
+        self._timeline_follow_times = []
+        self._timeline_follow_rows = []
+        self._rendered_names_signature = None
+        self._review_follow_suspended_until = 0.0
         self._selected_video_race = 0
         self._seek_slider.setRange(0, round(self._capture.duration * 1000))
         # Full-resolution HUD matching can exceed a 60 fps frame budget.
@@ -683,6 +708,8 @@ class MainWindow(QMainWindow):
             self._timeline_list.clear()
             self._rendered_timeline_entries = None
             self._rendered_timeline_source = None
+            self._timeline_follow_times = []
+            self._timeline_follow_rows = []
             return
         t = self._timeline
         self._analysis_progress.setVisible(self._review_mode_combo.currentText() == "Custom Room")
@@ -739,12 +766,25 @@ class MainWindow(QMainWindow):
                 if selected_key == (seconds, item.text()):
                     self._timeline_list.setCurrentItem(item)
             scrollbar.setValue(scroll_position)
+            follow_points = sorted((seconds, row) for row, (seconds, *_) in enumerate(entries))
+            self._timeline_follow_times = [seconds for seconds, _ in follow_points]
+            self._timeline_follow_rows = [row for _, row in follow_points]
             self._rendered_timeline_entries = entries
             self._rendered_timeline_source = t.source
-        self._show_video_names(self._selected_video_race)
+        if self._review_names_signature(self._selected_video_race) != self._rendered_names_signature:
+            self._show_video_names(self._selected_video_race)
         self._update_review_hit()
 
+    def _review_names_signature(self, race_index: int) -> tuple:
+        source = self._timeline.source if self._timeline else None
+        if not self._timeline or not 0 <= race_index < len(self._timeline.races):
+            return (source, race_index)
+        race = self._timeline.races[race_index]
+        return (source, race_index, repr(race.placements),
+                repr(race.placement_evidence), repr(race.preview_players))
+
     def _show_video_names(self, race_index: int) -> None:
+        self._rendered_names_signature = self._review_names_signature(race_index)
         self._names_list.clear()
         if not self._timeline or not 0 <= race_index < len(self._timeline.races):
             self._names_group.setTitle("Detected results (OCR)")
@@ -805,6 +845,7 @@ class MainWindow(QMainWindow):
             self._names_list.addItem("No reliable name reads yet.")
 
     def _review_timeline_item(self, item: QListWidgetItem) -> None:
+        self._review_follow_suspended_until = time.monotonic() + 5
         race_index = item.data(Qt.ItemDataRole.UserRole + 1)
         if race_index is not None:
             self._show_video_names(race_index)
@@ -814,6 +855,28 @@ class MainWindow(QMainWindow):
         if item.data(Qt.ItemDataRole.UserRole + 2) == "fall":
             seconds = max(0, seconds - .5)
         self._seek_video(seconds)
+
+    def _follow_review_timeline(self) -> None:
+        if (not self._timeline_follow_times or not self._timeline
+                or self._review_mode_combo.currentText() != "Custom Room"
+                or time.monotonic() < self._review_follow_suspended_until
+                or self._timeline_list.viewport().underMouse()
+                or self._timeline_list.verticalScrollBar().isSliderDown()
+                or self._names_list.viewport().underMouse()
+                or self._names_list.verticalScrollBar().isSliderDown()):
+            return
+        index = bisect_right(self._timeline_follow_times, self._capture.position) - 1
+        if index < 0:
+            return
+        item = self._timeline_list.item(self._timeline_follow_rows[index])
+        if item is None:
+            return
+        if self._timeline_list.currentItem() is not item:
+            self._timeline_list.setCurrentItem(item)
+            self._timeline_list.scrollToItem(item)
+        race_index = item.data(Qt.ItemDataRole.UserRole + 1)
+        if race_index is not None and race_index != self._selected_video_race:
+            self._show_video_names(race_index)
 
     def _on_mode_changed(self, _text: str = "") -> None:
         custom_room = self._mode_combo.currentText() == "Custom Room"
@@ -1411,6 +1474,7 @@ class MainWindow(QMainWindow):
         self._update_review_position(frame)
         self._update_review_hit()
         self._paint_frame(frame)
+        self._follow_review_timeline()
 
     def _update_review_hit(self) -> None:
         self._review_hit.setText("Hit event: —")

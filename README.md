@@ -244,6 +244,8 @@ half a second early. Course preview timestamps
 mark the map/player-list screen, not the starting gun. Boundaries are sampled
 every half second. Player-name OCR is a draft and may be incomplete or wrong;
 selecting a race shows its detected results beside the timeline.
+During playback, the selected timeline entry and race results follow the video.
+Clicking or scrolling either list temporarily suspends automatic following.
 Short clips containing only a race result screen appear as **Result clip** entries
 even when the finish banner and course preview are outside the file. **Refresh
 Names** works on these clips too.

@@ -5,7 +5,7 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 import cv2
 import numpy as np
 import pytest
-from PySide6.QtCore import Qt
+from PySide6.QtCore import QEvent, Qt
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication
 
@@ -211,6 +211,61 @@ def test_timeline_groups_races_laps_and_hits_without_item_entries(video, tmp_pat
         window._review_timeline_item(window._timeline_list.item(3))
         assert window._capture.position == pytest.approx(1., abs=.2)
         assert window._paused
+    finally:
+        window.close()
+
+
+def test_review_follows_playback_without_overriding_manual_timeline_use(video, tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(MainWindow, "_start_video_analysis", lambda self: None)
+    app = QApplication.instance() or QApplication([])
+    window = MainWindow(initial_video=str(video))
+    try:
+        window._timeline.races = [
+            VideoRace(0, "First", placements=[[1, "First player"]]),
+            VideoRace(2, "Second", placements=[[1, "Second player"]]),
+        ]
+        window._timeline.hit_events = [
+            dict(seconds=1, kind="item_hit", before=8, after=5),
+            dict(seconds=2.5, kind="fall", before=5, after=2),
+        ]
+        window._render_video_timeline()
+        window._seek_video(1.1)
+        assert "Player hit" in window._timeline_list.currentItem().text()
+        assert "Race 1" in window._names_group.title()
+        window._seek_video(2.1)
+        assert "Race 2" in window._timeline_list.currentItem().text()
+        assert "Race 2" in window._names_group.title()
+
+        first = window._timeline_list.item(0)
+        window._timeline_list.setCurrentItem(first)
+        window._review_timeline_item(first)
+        assert "Race 1" in window._names_group.title()
+        assert window._review_follow_suspended_until > 0
+        window._seek_video(2.7)
+        assert window._timeline_list.currentItem() is first
+        assert "Race 1" in window._names_group.title()
+        window._review_follow_suspended_until = 0
+        window.eventFilter(window._names_list.viewport(), QEvent(QEvent.Type.Wheel))
+        window._seek_video(2.7)
+        assert window._timeline_list.currentItem() is first
+        assert "Race 1" in window._names_group.title()
+        window._review_follow_suspended_until = 0
+        window._seek_video(2.7)
+        assert "Fall off track" in window._timeline_list.currentItem().text()
+        assert "Race 2" in window._names_group.title()
+
+        window._seek_video(0)
+        now = [100.]
+        monkeypatch.setattr("mktracker.ui.main_window.time.monotonic", lambda: now[0])
+        window._toggle_playback()
+        now[0] += 1.1
+        window._update_frame()
+        assert "Player hit" in window._timeline_list.currentItem().text()
+        now[0] += 1.1
+        window._update_frame()
+        assert "Race 2" in window._timeline_list.currentItem().text()
+        assert "Race 2" in window._names_group.title()
     finally:
         window.close()
 
