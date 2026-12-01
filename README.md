@@ -178,8 +178,21 @@ It reads 0–20, including zero and pickup digit animations. A dash
 means the icon is missing or the digits are uncertain. It updates on
 playback and direct paused seeks without keeping a previous count. Templates
 are bundled; no API key, game font, OCR process or rescan is needed. Other HUD
-layouts, extreme padding/cropping and heavily faded counters may remain unknown. Counts are not yet
-saved to the timeline or connected to Live View.
+layouts, extreme padding/cropping and heavily faded counters may remain unknown. The current
+count is not saved as a time series or connected to Live View.
+
+**Hit events** are found during Custom Room video analysis using confirmed
+two- or three-coin drops (or a drop to zero from one coin). A nearly pure-black
+full frame anchors a **Fall off track** when stable coin counts show a loss
+across the rescue. A separate confirmed loss before that screen remains an
+**Item hit (coin loss)**, including a lava contact or shell hit followed by a
+fall. Both entries appear in chronological order in the
+review timeline, can be clicked to seek, and briefly appear above the video
+during playback. Completed older timelines get a cue-only scan when reopened;
+their race results are preserved. This rule uses no visual reaction model or
+API. Coin loss alone does not prove which item caused it. Zero-coin hits and
+events with unreadable counters can be missed. The four-recording cue audit
+and its limits are documented in [coin-loss and fall validation](docs/hit-coin-fall-validation.md).
 
 Open the **Video Review** tab, choose **Custom Room**, then **Open Video…** and select an MP4 (or another
 OpenCV-supported video). Analysis starts locally in the background. The video
@@ -194,7 +207,7 @@ capture devices never clears the video timeline. Switching away from Video Revie
 pauses recorded playback; return and press Play to continue. A video passed on
 the command line opens directly in Video Review.
 
-The timeline lists each detected course preview, finish, and result screen.
+The timeline lists each detected course preview, finish, result screen, and hit event.
 Click an entry once to pause and jump to that moment. Course preview timestamps
 mark the map/player-list screen, not the starting gun. Boundaries are sampled
 every half second. Player-name OCR is a draft and may be incomplete or wrong;

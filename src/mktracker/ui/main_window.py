@@ -39,6 +39,8 @@ from mktracker.debug_config import load_debug_mode, save_debug_mode
 from mktracker.detection.match_settings import MatchSettings
 from mktracker.detection.hud_position import HudPositionReader
 from mktracker.detection.hud_coins import HudCoinReader
+from mktracker.detection.hit_events import HIT_SCAN_VERSION
+from mktracker.hit_scan import scan_hit_events
 from mktracker.discord_webhook import (
     EVENT_MATCH_END,
     EVENT_MATCH_START,
@@ -129,10 +131,11 @@ class _VideoAnalysisThread(QThread):
     failed = Signal(str)
     name_progress = Signal(int, int)
 
-    def __init__(self, source: str, *, names_only: bool = False) -> None:
+    def __init__(self, source: str, *, names_only: bool = False, scan_only: bool = False) -> None:
         super().__init__()
         self.source = source
         self.names_only = names_only
+        self.scan_only = scan_only
         self.had_error = False
 
     def run(self) -> None:
@@ -151,9 +154,19 @@ class _VideoAnalysisThread(QThread):
                     self.name_progress.emit(completed, len(timeline.races))
                 refresh_names(timeline, progress=updated, cancelled=self.isInterruptionRequested)
                 return
-            analyze_video(self.source,
-                          cancelled=self.isInterruptionRequested,
-                          progress=lambda timeline: self.progress.emit(copy.deepcopy(timeline)))
+            if self.scan_only:
+                capture = VideoCapture()
+                if not capture.open_file(self.source):
+                    raise ValueError(f"Cannot open video: {self.source}")
+                timeline = VideoTimeline.load(self.source, capture.duration)
+                capture.close()
+            else:
+                timeline = analyze_video(self.source,
+                                         cancelled=self.isInterruptionRequested,
+                                         progress=lambda timeline: self.progress.emit(copy.deepcopy(timeline)))
+            if timeline.complete and not self.isInterruptionRequested():
+                scan_hit_events(timeline, cancelled=self.isInterruptionRequested,
+                                progress=lambda timeline: self.progress.emit(copy.deepcopy(timeline)))
         except Exception as exc:
             self.had_error = True
             logger.exception("Video analysis failed")
@@ -354,6 +367,9 @@ class MainWindow(QMainWindow):
         self._review_coins.setStyleSheet("font-size: 18px; font-weight: bold; padding: 4px;")
         self._review_coins.setToolTip("Local coin count for this frame. A dash means the HUD is hidden or uncertain.")
         outer.addWidget(self._review_coins)
+        self._review_hit = QLabel("Hit event: —")
+        self._review_hit.setToolTip("Saved coin-loss and fall cues near the current video time.")
+        outer.addWidget(self._review_hit)
         self._review_video_label = QLabel("Open a video to review recorded gameplay")
         self._review_video_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self._review_video_label.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Ignored)
@@ -426,6 +442,7 @@ class MainWindow(QMainWindow):
         self._stop_video_analysis()
         self._review_position.setText("Race position: —")
         self._review_coins.setText("Coins: —")
+        self._review_hit.setText("Hit event: —")
         if not self._capture.open_file(path):
             self._set_playback_enabled(False)
             self._analysis_progress.hide()
@@ -455,8 +472,11 @@ class MainWindow(QMainWindow):
         self._render_video_timeline()
         self._on_review_mode_changed()
         self.statusBar().showMessage(f"Video: {path}")
-        if self._review_mode_combo.currentText() == "Custom Room" and not self._timeline.complete:
-            self._start_video_analysis()
+        if self._review_mode_combo.currentText() == "Custom Room":
+            if not self._timeline.complete:
+                self._start_video_analysis()
+            elif self._timeline.hit_scan_version < HIT_SCAN_VERSION:
+                self._start_video_analysis(scan_only=True)
         return True
 
     def _toggle_playback(self) -> None:
@@ -480,12 +500,17 @@ class MainWindow(QMainWindow):
         if not was_paused:
             self._playback_clock = (time.monotonic(), self._capture.position)
 
-    def _start_video_analysis(self, *, names_only: bool = False) -> None:
+    def _start_video_analysis(self, *, names_only: bool = False, scan_only: bool = False) -> None:
         if not self._capture.file_path or self._review_mode_combo.currentText() != "Custom Room":
             return
         if self._analysis_thread and self._analysis_thread.isRunning():
-            return
-        self._analysis_thread = _VideoAnalysisThread(self._capture.file_path, names_only=names_only)
+            if names_only and self._analysis_thread.scan_only:
+                self._analysis_thread.requestInterruption()
+                self._analysis_thread.wait()
+            else:
+                return
+        self._analysis_thread = _VideoAnalysisThread(self._capture.file_path,
+                                                     names_only=names_only, scan_only=scan_only)
         self._analysis_thread.progress.connect(self._on_video_progress)
         self._analysis_thread.failed.connect(self._on_video_analysis_failed)
         self._analysis_thread.name_progress.connect(self._on_name_progress)
@@ -493,12 +518,16 @@ class MainWindow(QMainWindow):
         self._analysis_thread.start()
         self._analysis_progress.setRange(0, 1000)
         self._analysis_progress.setValue(0)
-        self._analysis_progress.setFormat("%p% · Refreshing names…" if names_only else "%p% analyzed · Starting…")
+        self._analysis_progress.setFormat("%p% · Refreshing names…" if names_only else
+                                          "%p% · Scanning hit cues…" if scan_only else
+                                          "%p% analyzed · Starting…")
         self._analysis_progress.show()
         self._review_mode_combo.setEnabled(False)
         self._analyze_btn.setEnabled(False)
-        self._refresh_names_btn.setEnabled(False)
-        self._analysis_status.setText("Refreshing saved race names…" if names_only else "Analyzing video locally… You can play, pause, and seek while analysis runs.")
+        self._refresh_names_btn.setEnabled(scan_only and bool(self._timeline and self._timeline.races))
+        self._analysis_status.setText("Refreshing saved race names…" if names_only else
+                                      "Scanning video for coin-loss hits and falls…" if scan_only else
+                                      "Analyzing video locally… You can play, pause, and seek while analysis runs.")
 
     def _on_name_progress(self, completed: int, total: int) -> None:
         if self.sender() is not self._analysis_thread:
@@ -527,6 +556,11 @@ class MainWindow(QMainWindow):
             self._analysis_progress.setRange(0, 1000)
             self._analysis_progress.setValue(1000)
             self._analysis_progress.setFormat("100% · Names refreshed")
+        if (self._analysis_thread.names_only and self._timeline and self._timeline.complete
+                and self._timeline.hit_scan_version < HIT_SCAN_VERSION):
+            QTimer.singleShot(250, lambda: self._start_video_analysis(scan_only=True)
+                              if self.isVisible() and self._timeline
+                              and self._timeline.hit_scan_version < HIT_SCAN_VERSION else None)
 
     def _on_video_progress(self, timeline: VideoTimeline) -> None:
         if self.sender() is not None and self.sender() is not self._analysis_thread:
@@ -542,24 +576,33 @@ class MainWindow(QMainWindow):
             return
         t = self._timeline
         self._analysis_progress.setVisible(self._review_mode_combo.currentText() == "Custom Room")
+        scanning_hits = (t.complete and t.hit_scan_version < HIT_SCAN_VERSION
+                         and self._analysis_thread is not None and self._analysis_thread.isRunning()
+                         and not self._analysis_thread.names_only)
         if t.duration > 0 or t.complete:
             self._analysis_progress.setRange(0, 1000)
-            value = 1000 if t.complete else min(999, max(0, int(1000 * t.analyzed_until / t.duration)))
+            value = (min(999, max(0, int(1000 * t.hit_scanned_until / t.duration)))
+                     if scanning_hits and t.duration else 1000 if t.complete else
+                     min(999, max(0, int(1000 * t.analyzed_until / t.duration))))
             self._analysis_progress.setValue(value)
             self._analysis_progress.setFormat(
+                "%p% · Scanning hit cues" if scanning_hits else
                 "100% · Analysis complete" if t.complete else
                 f"%p% analyzed · {timestamp(t.analyzed_until)} / {timestamp(t.duration)}"
             )
         else:
             self._analysis_progress.setRange(0, 0)
             self._analysis_progress.setFormat("Analyzing…")
-        state = "Analysis complete" if t.complete else f"Analyzed through {timestamp(t.analyzed_until)} / {timestamp(t.duration)}"
+        state = (f"Scanning hit cues through {timestamp(t.hit_scanned_until)} / {timestamp(t.duration)}"
+                 if scanning_hits else "Analysis complete" if t.complete else
+                 f"Analyzed through {timestamp(t.analyzed_until)} / {timestamp(t.duration)}")
         width, height = self._capture.resolution
         resolution_note = (f" · {width}×{height} source; name OCR may be less accurate below 1080p"
                            if width < 1920 or height < 1080 else "")
         preview_note = ("Course preview times are sampled; "
                         if any(race.track != "Result clip" for race in t.races) else "")
-        self._analysis_status.setText(f"{state} · {len(t.races)} races{resolution_note} · Click an entry to review. {preview_note}OCR results need review.")
+        self._analysis_status.setText(f"{state} · {len(t.races)} races · {len(t.hit_events)} hit events{resolution_note} · Click an entry to review. {preview_note}OCR results need review.")
+        entries_to_show = []
         for number, race in enumerate(t.races, 1):
             entries = [(race.start, f"Race {number} · Result clip" if race.track == "Result clip" else
                         f"Race {number} · {race.track} · Course preview")]
@@ -568,12 +611,23 @@ class MainWindow(QMainWindow):
             if race.results is not None:
                 entries.append((race.results, f"    Race {number} · Results (OCR draft: {len(race.placements)} names)"))
             for seconds, label in entries:
-                item = QListWidgetItem(f"{timestamp(seconds)}  {label}")
-                item.setData(Qt.ItemDataRole.UserRole, seconds)
-                item.setData(Qt.ItemDataRole.UserRole + 1, number - 1)
-                item.setToolTip(race.review_note + "\n" + "\n".join(f"{place}. {name}" for place, name in race.placements))
-                self._timeline_list.addItem(item)
+                entries_to_show.append((seconds, label, number - 1,
+                                        race.review_note + "\n" + "\n".join(
+                                            f"{place}. {name}" for place, name in race.placements)))
+        for event in t.hit_events:
+            label = "Fall off track" if event["kind"] == "fall" else "Item hit (coin loss)"
+            label += f" · coins {event['before']} → {event['after']}"
+            entries_to_show.append((event["seconds"], label, None,
+                                    "Coin loss near a pure black frame." if event["kind"] == "fall"
+                                    else "Confirmed coin loss; review footage to verify the item hit."))
+        for seconds, label, race_index, tip in sorted(entries_to_show, key=lambda entry: entry[0]):
+            item = QListWidgetItem(f"{timestamp(seconds)}  {label}")
+            item.setData(Qt.ItemDataRole.UserRole, seconds)
+            item.setData(Qt.ItemDataRole.UserRole + 1, race_index)
+            item.setToolTip(tip)
+            self._timeline_list.addItem(item)
         self._show_video_names(self._selected_video_race)
+        self._update_review_hit()
 
     def _show_video_names(self, race_index: int) -> None:
         self._names_list.clear()
@@ -659,6 +713,7 @@ class MainWindow(QMainWindow):
         analyzing = self._analysis_thread is not None and self._analysis_thread.isRunning()
         custom_room = self._review_mode_combo.currentText() == "Custom Room"
         self._update_review_position(self._last_frame)
+        self._update_review_hit()
         self._analyze_btn.setEnabled(bool(self._capture.file_path) and custom_room and not analyzing)
         self._refresh_names_btn.setEnabled(bool(self._capture.file_path and self._timeline and self._timeline.races)
                                           and custom_room and not analyzing)
@@ -1236,7 +1291,20 @@ class MainWindow(QMainWindow):
 
         self._last_frame = frame
         self._update_review_position(frame)
+        self._update_review_hit()
         self._paint_frame(frame)
+
+    def _update_review_hit(self) -> None:
+        self._review_hit.setText("Hit event: —")
+        if self._review_mode_combo.currentText() != "Custom Room" or not self._timeline:
+            return
+        now = self._capture.position
+        nearby = [event for event in self._timeline.hit_events
+                  if 0 <= now - event["seconds"] <= 1.5]
+        if nearby:
+            event = nearby[-1]
+            label = "Fall off track" if event["kind"] == "fall" else "Item hit (coin loss)"
+            self._review_hit.setText(f"Hit event: {label} · coins {event['before']} → {event['after']}")
 
     def _update_review_position(self, frame: np.ndarray | None) -> None:
         rank = None
