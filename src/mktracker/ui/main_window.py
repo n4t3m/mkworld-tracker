@@ -708,7 +708,7 @@ class MainWindow(QMainWindow):
                 item.setData(Qt.ItemDataRole.UserRole, seconds)
                 item.setData(Qt.ItemDataRole.UserRole + 1, race_index)
                 item.setToolTip(tip)
-                if kind in ("race", "lap"):
+                if kind in ("race", "lap", "finish"):
                     font = item.font()
                     font.setBold(True)
                     item.setFont(font)
