@@ -39,6 +39,7 @@ from mktracker.debug_config import load_debug_mode, save_debug_mode
 from mktracker.detection.match_settings import MatchSettings
 from mktracker.detection.hud_position import HudPositionReader
 from mktracker.detection.hud_coins import HudCoinReader
+from mktracker.detection.hud_laps import HudLapReader
 from mktracker.detection.hit_events import HIT_SCAN_VERSION
 from mktracker.hit_scan import scan_hit_events
 from mktracker.discord_webhook import (
@@ -195,6 +196,7 @@ class MainWindow(QMainWindow):
         self._selected_video_race = 0
         self._position_reader = HudPositionReader()
         self._coin_reader = HudCoinReader()
+        self._lap_reader = HudLapReader()
 
         self._build_ui()
         if not initial_video:
@@ -367,6 +369,10 @@ class MainWindow(QMainWindow):
         self._review_coins.setStyleSheet("font-size: 18px; font-weight: bold; padding: 4px;")
         self._review_coins.setToolTip("Local coin count for this frame. A dash means the HUD is hidden or uncertain.")
         outer.addWidget(self._review_coins)
+        self._review_laps = QLabel("Lap / checkpoint: —")
+        self._review_laps.setStyleSheet("font-size: 18px; font-weight: bold; padding: 4px;")
+        self._review_laps.setToolTip("Current lap or checkpoint fraction read from this frame. A dash means the HUD is hidden or uncertain.")
+        outer.addWidget(self._review_laps)
         self._review_hit = QLabel("Hit event: —")
         self._review_hit.setToolTip("Saved coin-loss and fall cues near the current video time.")
         outer.addWidget(self._review_hit)
@@ -442,6 +448,7 @@ class MainWindow(QMainWindow):
         self._stop_video_analysis()
         self._review_position.setText("Race position: —")
         self._review_coins.setText("Coins: —")
+        self._review_laps.setText("Lap / checkpoint: —")
         self._review_hit.setText("Hit event: —")
         if not self._capture.open_file(path):
             self._set_playback_enabled(False)
@@ -1309,14 +1316,18 @@ class MainWindow(QMainWindow):
     def _update_review_position(self, frame: np.ndarray | None) -> None:
         rank = None
         coins = None
+        laps = None
         if frame is not None and self._review_mode_combo.currentText() == "Custom Room":
             rank = self._position_reader.read(frame)
             coins = self._coin_reader.read(frame)
+            laps = self._lap_reader.read(frame)
         suffix = ("th" if rank is None or 10 <= rank % 100 <= 20
                   else {1: "st", 2: "nd", 3: "rd"}.get(rank % 10, "th"))
         value = f"{rank}{suffix}" if rank is not None else "—"
         self._review_position.setText(f"Race position: {value}")
         self._review_coins.setText(f"Coins: {coins if coins is not None else '—'}")
+        self._review_laps.setText(f"Lap / checkpoint: {laps[0]}/{laps[1]}" if laps is not None
+                                  else "Lap / checkpoint: —")
 
     def _update_live_frame(self) -> None:
         frame = self._live_capture.read_frame()

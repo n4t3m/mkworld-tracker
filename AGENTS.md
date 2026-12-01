@@ -13,8 +13,9 @@ paths; current source and this handoff take precedence over those descriptions.
 - Race position is implemented **only in Video Review**, for single-player,
   full-screen 1st–24th HUDs. Do not connect it to live tracking as part of unrelated
   work. Coin count is also implemented only in Video Review for blue/red
-  single-player colored/neutral HUDs (0–20); lap/checkpoint and item reading are
-  not implemented.
+  single-player colored/neutral HUDs (0–20). Lap/checkpoint fractions are
+  implemented only in Video Review for single-player full-screen HUDs;
+  item reading is not implemented.
 - The position is read from each displayed frame, including direct seeks while
   paused. It is not saved as a time series. Missing/ambiguous evidence shows a
   dash; do not silently retain the last position across hidden HUDs or seeks.
@@ -30,6 +31,11 @@ paths; current source and this handoff take precedence over those descriptions.
   resizing, recompressed video, direct seeks and mode changes, plus original
   full capture-card fixtures and asymmetric side/top/bottom padding. Run it alongside
   position and video-review regressions when changing the shared UI.
+- `src/mktracker/detection/hud_laps.py`: frame-independent lap/checkpoint
+  fraction read from the flag panel beside the coin counter. It uses the
+  coin-icon anchor and bundled digit shapes; unknown HUDs show a dash.
+  `tests/test_hud_laps.py` covers blue/red/neutral 3-, 4-, 5-, and 6-section HUDs,
+  hidden panels, capture padding, resizing, direct seeks and mode changes.
 
 - `src/mktracker/detection/hud_position.py`: local position shape matching. The
   search covers the lower-right 35% in each dimension; numeral/suffix alignment
@@ -42,7 +48,7 @@ paths; current source and this handoff take precedence over those descriptions.
 - `src/mktracker/detection/position_templates/`: bundled 1st–24th silhouettes
   and neutral 2nd/3rd edge templates, with their provenance. These must remain
   available in installed packages.
-- `src/mktracker/ui/main_window.py`: Video Review position label, playback,
+- `src/mktracker/ui/main_window.py`: Video Review position, coin and lap labels, playback,
   seeking, independent live capture and background video-analysis thread.
 - `src/mktracker/video_analysis.py`: recorded race boundaries and result-name
   analysis. `video_timeline.py`: cached race metadata, independent of playback.
@@ -117,7 +123,7 @@ files. This app can still run without checkpoints using its fallback readers.
 Install the test runner explicitly; pytest is not an application dependency:
 
 ```sh
-uv run --with pytest python -m pytest tests/test_hud_position.py tests/test_video_review.py -q
+uv run --with pytest python -m pytest tests/test_hud_laps.py tests/test_hud_coins.py tests/test_hud_position.py tests/test_video_review.py -q
 ```
 
 For position changes, also run the relevant regressions used for this feature:

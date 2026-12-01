@@ -5,7 +5,7 @@ import cv2
 import numpy as np
 
 
-def coin_regions(frame: np.ndarray) -> list[np.ndarray]:
+def coin_regions(frame: np.ndarray, *, output_width: int = 150) -> list[np.ndarray]:
     """Locate compact gold coin icons within the lower-left HUD search area.
 
     Coordinates are relative to each detected icon, not the recording border.
@@ -30,10 +30,10 @@ def coin_regions(frame: np.ndarray) -> list[np.ndarray]:
         scale = height / 40
         left = x + width / 2 - 41 * scale
         top = y + height / 2 - 34 * scale
-        if left < 0 or top < 0 or left + 150 * scale > 672 or top + 70 * scale > 324:
+        if left < 0 or top < 0 or left + output_width * scale > 672 or top + 70 * scale > 324:
             continue
         transform = np.float32([[scale, 0, left], [0, scale, top]])
-        regions.append(cv2.warpAffine(area, transform, (150, 70),
+        regions.append(cv2.warpAffine(area, transform, (output_width, 70),
                                      flags=cv2.INTER_LINEAR | cv2.WARP_INVERSE_MAP))
     return regions
 

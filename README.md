@@ -181,6 +181,16 @@ are bundled; no API key, game font, OCR process or rescan is needed. Other HUD
 layouts, extreme padding/cropping and heavily faded counters may remain unknown. The current
 count is not saved as a time series or connected to Live View.
 
+**Lap / checkpoint** reads the flag-panel fraction beside the coin counter in
+Custom Room Video Review. Held-out frames cover 1/3–3/3 laps and 4-, 5-,
+and 6-section checkpoint courses, including blue, red, and neutral HUD panels.
+The current frame is read during playback and direct paused seeks; a hidden or
+uncertain panel shows a dash. The reader uses the coin icon to anchor the
+neighboring flag panel, so it supports the same capture padding and resizing
+without a recording-specific crop. It is local and does not save a lap history
+or affect Live View. Other HUD layouts and frames without the coin anchor can
+remain unknown.
+
 **Hit events** are found during Custom Room video analysis using confirmed
 two- or three-coin drops (or a drop to zero from one coin). A nearly pure-black
 full frame anchors a **Fall off track** when stable coin counts show a loss
