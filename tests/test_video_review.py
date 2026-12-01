@@ -111,6 +111,41 @@ def test_open_pause_and_click_timeline_preserves_analysis(video, tmp_path, monke
         window.close()
 
 
+def test_analysis_updates_keep_timeline_scroll_and_lower_entries_clickable(video, tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(MainWindow, "_start_video_analysis", lambda self: None)
+    app = QApplication.instance() or QApplication([])
+    window = MainWindow(initial_video=str(video))
+    window.resize(1280, 800)
+    window.show()
+    try:
+        window._timeline.races = [VideoRace(i * .12, f"Course {i}") for i in range(30)]
+        window._render_video_timeline()
+        app.processEvents()
+        timeline_list = window._timeline_list
+        scrollbar = timeline_list.verticalScrollBar()
+        assert scrollbar.maximum() > 0
+        scrollbar.setValue(scrollbar.maximum())
+        last_item = timeline_list.item(timeline_list.count() - 1)
+        window._timeline.analyzed_until = 2
+        window._on_video_progress(window._timeline)
+        assert scrollbar.value() == scrollbar.maximum()
+        assert timeline_list.item(timeline_list.count() - 1) is last_item
+
+        window._timeline.races.append(VideoRace(3.8, "Last course"))
+        window._on_video_progress(window._timeline)
+        assert scrollbar.value() > 0
+        scrollbar.setValue(scrollbar.maximum())
+        app.processEvents()
+        last_item = timeline_list.item(timeline_list.count() - 1)
+        QTest.mouseClick(timeline_list.viewport(), Qt.MouseButton.LeftButton,
+                         pos=timeline_list.visualItemRect(last_item).center())
+        assert window._capture.position == pytest.approx(3.8, abs=.2)
+        assert window._paused
+    finally:
+        window.close()
+
+
 def test_course_banner_excludes_previous_course_in_free_roam():
     from pathlib import Path
     from mktracker.video_analysis import read_course, has_result_table, has_race_point_differentials

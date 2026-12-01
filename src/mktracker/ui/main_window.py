@@ -498,6 +498,8 @@ class MainWindow(QMainWindow):
                if width < 1920 or height < 1080 else "")
         )
         self._timeline = VideoTimeline.load(path, self._capture.duration)
+        self._rendered_timeline_entries = None
+        self._rendered_timeline_source = None
         self._selected_video_race = 0
         self._seek_slider.setRange(0, round(self._capture.duration * 1000))
         # Full-resolution HUD matching can exceed a 60 fps frame budget.
@@ -614,8 +616,10 @@ class MainWindow(QMainWindow):
             self._update_review_position(self._last_frame)
 
     def _render_video_timeline(self) -> None:
-        self._timeline_list.clear()
         if not self._timeline:
+            self._timeline_list.clear()
+            self._rendered_timeline_entries = None
+            self._rendered_timeline_source = None
             return
         t = self._timeline
         self._analysis_progress.setVisible(self._review_mode_combo.currentText() == "Custom Room")
@@ -677,12 +681,27 @@ class MainWindow(QMainWindow):
             slot = "next item" if interval["slot"] == "reserve" else "item"
             entries_to_show.append((interval["start"], f"{slot.title()} roulette · Spinning", None,
                                     "Item acquired; the roulette has not resolved. The shown icons are not final."))
-        for seconds, label, race_index, tip in sorted(entries_to_show, key=lambda entry: entry[0]):
-            item = QListWidgetItem(f"{timestamp(seconds)}  {label}")
-            item.setData(Qt.ItemDataRole.UserRole, seconds)
-            item.setData(Qt.ItemDataRole.UserRole + 1, race_index)
-            item.setToolTip(tip)
-            self._timeline_list.addItem(item)
+        entries = tuple(sorted(entries_to_show, key=lambda entry: entry[0]))
+        if (entries != getattr(self, "_rendered_timeline_entries", None)
+                or t.source != getattr(self, "_rendered_timeline_source", None)):
+            same_source = t.source == getattr(self, "_rendered_timeline_source", None)
+            scrollbar = self._timeline_list.verticalScrollBar()
+            scroll_position = scrollbar.value() if same_source else 0
+            selected = self._timeline_list.currentItem() if same_source else None
+            selected_key = ((selected.data(Qt.ItemDataRole.UserRole), selected.text())
+                            if selected else None)
+            self._timeline_list.clear()
+            for seconds, label, race_index, tip in entries:
+                item = QListWidgetItem(f"{timestamp(seconds)}  {label}")
+                item.setData(Qt.ItemDataRole.UserRole, seconds)
+                item.setData(Qt.ItemDataRole.UserRole + 1, race_index)
+                item.setToolTip(tip)
+                self._timeline_list.addItem(item)
+                if selected_key == (seconds, item.text()):
+                    self._timeline_list.setCurrentItem(item)
+            scrollbar.setValue(scroll_position)
+            self._rendered_timeline_entries = entries
+            self._rendered_timeline_source = t.source
         self._show_video_names(self._selected_video_race)
         self._update_review_hit()
 
