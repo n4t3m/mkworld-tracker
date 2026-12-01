@@ -380,7 +380,7 @@ class MainWindow(QMainWindow):
         self._review_laps.setStyleSheet("font-size: 16px; font-weight: bold; padding: 2px;")
         self._review_laps.setToolTip("Current lap or checkpoint fraction read from this frame. A dash means the HUD is hidden or uncertain.")
         hud_row.addWidget(self._review_laps)
-        self._review_item = QLabel("Item: —")
+        self._review_item = QLabel("Item: — · Pocket: —")
         self._review_item.setStyleSheet("font-size: 16px; font-weight: bold; padding: 2px;")
         self._review_item.setToolTip("Current main item slot. A dash means hidden or uncertain; Empty means a visible vacant slot.")
         self._review_item.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
@@ -478,7 +478,7 @@ class MainWindow(QMainWindow):
         self._review_position.setText("Race position: —")
         self._review_coins.setText("Coins: —")
         self._review_laps.setText("Lap / checkpoint: —")
-        self._review_item.setText("Item: —")
+        self._review_item.setText("Item: — · Pocket: —")
         self._review_hit.setText("Hit event: —")
         if not self._capture.open_file(path):
             self._set_playback_enabled(False)
@@ -665,11 +665,11 @@ class MainWindow(QMainWindow):
                                     else "Confirmed coin loss; review footage to verify the item hit."))
         for interval in t.item_held_intervals:
             name = ITEM_NAMES.get(interval["item"], interval["item"])
-            slot = "Item" if interval["slot"] == "main" else "Next item"
+            slot = "Item" if interval["slot"] == "main" else "Pocket"
             entries_to_show.append((interval["start"], f"{slot} held · {name}", None,
                                     f"Seen from {timestamp(interval['start'])} to {timestamp(interval['end'])}."))
         for interval in t.item_spin_intervals:
-            slot = "next item" if interval["slot"] == "reserve" else "item"
+            slot = "pocket" if interval["slot"] == "reserve" else "item"
             entries_to_show.append((interval["start"], f"{slot.title()} roulette · Spinning", None,
                                     "Item acquired; the roulette has not resolved. The shown icons are not final."))
         entries = tuple(sorted(entries_to_show, key=lambda entry: entry[0]))
@@ -1405,7 +1405,7 @@ class MainWindow(QMainWindow):
         def label(value):
             return ITEM_NAMES.get(value, "Spinning" if value == "spinning" else
                                   "Empty" if value == "empty" else "—")
-        self._review_item.setText(f"Item: {label(item)} · Next: {label(reserve)}")
+        self._review_item.setText(f"Item: {label(item)} · Pocket: {label(reserve)}")
 
     def _update_live_frame(self) -> None:
         frame = self._live_capture.read_frame()

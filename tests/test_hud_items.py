@@ -175,15 +175,15 @@ def test_review_item_labels_clear_on_hidden_frame_and_show_cached_roulette(monke
         crop = cv2.imread(str(FIXTURES / "7k6Q_125.png"))
         frame[:crop.shape[0], :crop.shape[1]] = crop
         window._update_review_position(frame)
-        assert window._review_item.text() == "Item: Mushroom · Next: Triple Mushroom"
+        assert window._review_item.text() == "Item: Mushroom · Pocket: Triple Mushroom"
         window._timeline = SimpleNamespace(item_spin_intervals=[
             dict(start=1., end=2., slot="reserve")])
         window._capture.position = 1.5
         window._update_review_position(frame)
-        assert window._review_item.text() == "Item: Mushroom · Next: Spinning"
+        assert window._review_item.text() == "Item: Mushroom · Pocket: Spinning"
         window._timeline = None
         window._update_review_position(np.zeros_like(frame))
-        assert window._review_item.text() == "Item: — · Next: —"
+        assert window._review_item.text() == "Item: — · Pocket: —"
     finally:
         window._capture = original_capture
         window.close()
