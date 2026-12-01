@@ -12,7 +12,7 @@ from PySide6.QtWidgets import QApplication
 from mktracker.detection.hit_events import is_black_frame
 from mktracker.hit_scan import classify_events, classify_lap_markers, scan_hit_events
 from mktracker.ui.main_window import MainWindow
-from mktracker.video_timeline import VideoRace, VideoTimeline
+from mktracker.video_timeline import VideoRace, VideoTimeline, timestamp
 
 
 def test_lap_markers_require_repeated_forward_reads_within_each_race():
@@ -134,8 +134,10 @@ def test_scan_persists_events_and_review_seeks(tmp_path, monkeypatch):
         assert not any("coins" in label for label in labels)
         fall = next(window._timeline_list.item(i) for i, label in enumerate(labels)
                     if "Fall off track" in label)
+        fall_seconds = timeline.hit_events[1]["seconds"]
+        assert fall.text().endswith(timestamp(fall_seconds))
         window._review_timeline_item(fall)
         assert window._paused
-        assert "Fall off track" in window._review_hit.text()
+        assert window._capture.position == pytest.approx(max(0, fall_seconds - .5), abs=.11)
     finally:
         window.close()

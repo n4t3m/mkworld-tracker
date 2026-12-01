@@ -104,7 +104,8 @@ def _review_timeline_entries(timeline: VideoTimeline) -> tuple:
                 tip = ("Coin loss near a pure black frame." if value["kind"] == "fall"
                        else "Confirmed coin loss; review footage to verify the hit.")
                 level = 2 if any(marker["seconds"] <= seconds for marker in markers) else 1
-                entries.append((seconds, label, race_index, tip, level, "hit"))
+                entries.append((seconds, label, race_index, tip, level,
+                                "fall" if value["kind"] == "fall" else "hit"))
             else:
                 entries.append((seconds, "Finish", race_index, race.review_note, 1, "finish"))
     extra = [event for index, event in enumerate(timeline.hit_events)
@@ -114,7 +115,8 @@ def _review_timeline_entries(timeline: VideoTimeline) -> tuple:
         for event in extra:
             label = "Fall off track" if event["kind"] == "fall" else "Player hit"
             entries.append((event["seconds"], label, None,
-                            "Confirmed coin loss outside a detected race.", 1, "hit"))
+                            "Confirmed coin loss outside a detected race.", 1,
+                            "fall" if event["kind"] == "fall" else "hit"))
     return tuple(entries)
 
 
@@ -707,6 +709,7 @@ class MainWindow(QMainWindow):
                 item = QListWidgetItem(f"{'    ' * level}{label}  ·  {timestamp(seconds)}")
                 item.setData(Qt.ItemDataRole.UserRole, seconds)
                 item.setData(Qt.ItemDataRole.UserRole + 1, race_index)
+                item.setData(Qt.ItemDataRole.UserRole + 2, kind)
                 item.setToolTip(tip)
                 if kind in ("race", "lap", "finish"):
                     font = item.font()
@@ -790,7 +793,10 @@ class MainWindow(QMainWindow):
             self._show_video_names(race_index)
         self._paused = True
         self._play_btn.setText("Play")
-        self._seek_video(item.data(Qt.ItemDataRole.UserRole))
+        seconds = item.data(Qt.ItemDataRole.UserRole)
+        if item.data(Qt.ItemDataRole.UserRole + 2) == "fall":
+            seconds = max(0, seconds - .5)
+        self._seek_video(seconds)
 
     def _on_mode_changed(self, _text: str = "") -> None:
         custom_room = self._mode_combo.currentText() == "Custom Room"

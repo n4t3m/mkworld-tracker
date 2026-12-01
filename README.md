@@ -216,8 +216,9 @@ full frame anchors a **Fall off track** when stable coin counts show a loss
 across the rescue. A separate confirmed loss before that screen remains an
 **Player hit**, including a lava contact or shell hit followed by a fall.
 The review timeline groups confirmed HUD laps and hits under each race, without
-coin counts in its rows. Entries can be clicked to seek, and hits briefly appear
-above the video during playback. Completed older timelines get a cue-only scan when reopened;
+coin counts in its rows. Entries can be clicked to seek; Fall off track opens
+half a second before the marker for context. Hits briefly appear above the
+video during playback. Completed older timelines get a cue-only scan when reopened;
 their race results are preserved. This rule uses no visual reaction model or
 API. Coin loss alone does not prove which item caused it. Zero-coin hits and
 events with unreadable counters can be missed. The four-recording cue audit
