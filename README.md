@@ -189,9 +189,10 @@ and 6-section checkpoint courses, including blue, red, and neutral HUD panels.
 The current frame is read during playback and direct paused seeks; a hidden or
 uncertain panel shows a dash. The reader uses the coin icon to anchor the
 neighboring flag panel, so it supports the same capture padding and resizing
-without a recording-specific crop. It is local and does not save a lap history
-or affect Live View. Other HUD layouts and frames without the coin anchor can
-remain unknown.
+without a recording-specific crop. The current-frame label remains independent
+of playback history; video analysis saves repeated lap readings as timeline
+markers. This does not affect Live View. Other HUD layouts and frames without
+the coin anchor can remain unknown.
 
 **Items** reads the large current-item slot and smaller reserve slot in
 single-player Custom Room Video Review. The label updates from the displayed
@@ -199,10 +200,11 @@ frame during playback and direct seeks. A dash means the icon is hidden or
 uncertain; **Empty** means a vacant slot is visible. **Spinning** marks an
 unresolved item roulette, so passing icons are not reported as the item
 received. Video analysis saves roulette intervals and intervals where an item
-is repeatedly visible in the main or reserve slot, and lists when each item
-was held in the review timeline. The timeline does not infer whether an item
-was used. The reader covers the 31 numbered item-icon appearances and Dash
-Food illustrations in the current HUD artwork, including two-item states.
+is repeatedly visible in the main or reserve slot. Item entries are currently
+hidden from the review timeline to keep it focused on races, laps, hits and
+finishes. The timeline does not infer whether an item was used. The reader
+covers the 31 numbered item-icon appearances and Dash Food illustrations in
+the current HUD artwork, including two-item states.
 It uses local image comparison and motion changes, without a model or API.
 Hidden, heavily obscured, or unfamiliar HUD layouts may show a dash. See the
 [item icon inventory](docs/item-asset-inventory.md) and
@@ -212,10 +214,10 @@ Hidden, heavily obscured, or unfamiliar HUD layouts may show a dash. See the
 two- or three-coin drops (or a drop to zero from one coin). A nearly pure-black
 full frame anchors a **Fall off track** when stable coin counts show a loss
 across the rescue. A separate confirmed loss before that screen remains an
-**Item hit (coin loss)**, including a lava contact or shell hit followed by a
-fall. Both entries appear in chronological order in the
-review timeline, can be clicked to seek, and briefly appear above the video
-during playback. Completed older timelines get a cue-only scan when reopened;
+**Player hit**, including a lava contact or shell hit followed by a fall.
+The review timeline groups confirmed HUD laps and hits under each race, without
+coin counts in its rows. Entries can be clicked to seek, and hits briefly appear
+above the video during playback. Completed older timelines get a cue-only scan when reopened;
 their race results are preserved. This rule uses no visual reaction model or
 API. Coin loss alone does not prove which item caused it. Zero-coin hits and
 events with unreadable counters can be missed. The four-recording cue audit

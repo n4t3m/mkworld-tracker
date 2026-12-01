@@ -146,22 +146,42 @@ def test_analysis_updates_keep_timeline_scroll_and_lower_entries_clickable(video
         window.close()
 
 
-def test_timeline_shows_held_items_without_old_use_cues(video, tmp_path, monkeypatch):
+def test_timeline_groups_races_laps_and_hits_without_item_entries(video, tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     monkeypatch.setattr(MainWindow, "_start_video_analysis", lambda self: None)
     app = QApplication.instance() or QApplication([])
     window = MainWindow(initial_video=str(video))
     try:
+        window._timeline.races = [VideoRace(0, "Acorn Heights", finish=2),
+                                  VideoRace(2.5, "Dandelion Depths", finish=3.5)]
+        window._timeline.lap_markers = [
+            dict(seconds=.25, race_index=0, section=1, total=3),
+            dict(seconds=1., race_index=0, section=2, total=3),
+            dict(seconds=2.6, race_index=1, section=1, total=5),
+        ]
+        window._timeline.hit_events = [
+            dict(seconds=.8, kind="item_hit", before=8, after=5),
+            dict(seconds=1.2, kind="fall", before=5, after=2),
+            dict(seconds=3., kind="item_hit", before=7, after=4),
+        ]
         window._timeline.item_events = [dict(seconds=1., item="green_shell", cue="stack_decrease", uses=1)]
         window._timeline.item_held_intervals = [
             dict(start=1., end=1.5, slot="main", item="triple_green_shell"),
             dict(start=1.75, end=2.5, slot="main", item="double_green_shell"),
         ]
+        window._timeline.item_spin_intervals = [dict(start=1., end=1.5, slot="reserve")]
         window._render_video_timeline()
-        labels = [window._timeline_list.item(i).text() for i in range(window._timeline_list.count())]
-        assert any("Item held · Triple Green Shell" in label for label in labels)
-        assert any("Item held · Two Green Shells" in label for label in labels)
-        assert not any("used" in label.lower() or "left slot" in label.lower() for label in labels)
+        labels = [window._timeline_list.item(i).text().strip().split("  ·  ")[0]
+                  for i in range(window._timeline_list.count())]
+        assert labels == ["Race 1 · Acorn Heights", "Lap 1", "Player hit", "Lap 2",
+                          "Fall off track", "Finish", "Race 2 · Dandelion Depths",
+                          "Lap 1", "Player hit", "Finish"]
+        assert all("coins" not in window._timeline_list.item(i).text().lower()
+                   for i in range(window._timeline_list.count()))
+        assert window._timeline_list.item(2).text().startswith("        Player hit")
+        window._review_timeline_item(window._timeline_list.item(3))
+        assert window._capture.position == pytest.approx(1., abs=.2)
+        assert window._paused
     finally:
         window.close()
 

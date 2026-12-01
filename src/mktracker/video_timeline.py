@@ -36,6 +36,7 @@ class VideoTimeline:
     analyzed_until: float = 0.0
     complete: bool = False
     hit_events: list[dict] = field(default_factory=list)
+    lap_markers: list[dict] = field(default_factory=list)
     hit_scan_version: int = 0
     hit_scanned_until: float = 0.0
     item_events: list[dict] = field(default_factory=list)

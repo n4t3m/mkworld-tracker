@@ -70,6 +70,54 @@ from mktracker.detection.font_symbols import configured_font_path, save_font_pat
 _CAPTURE_DIR = "captured_frames"
 
 
+def _review_timeline_entries(timeline: VideoTimeline) -> tuple:
+    """Group saved hits beneath their race and confirmed HUD subdivision."""
+    entries = []
+    assigned_hits = set()
+    for race_index, race in enumerate(timeline.races):
+        number = race_index + 1
+        next_start = (timeline.races[number].start if number < len(timeline.races)
+                      else timeline.duration)
+        end = min(next_start, race.finish if race.finish is not None else timeline.duration)
+        race_name = f"Race {number} · {race.track}"
+        tip = race.review_note + "\n" + "\n".join(
+            f"{place}. {name}" for place, name in race.placements)
+        entries.append((race.start, race_name, race_index, tip, 0, "race"))
+        markers = sorted((marker for marker in timeline.lap_markers
+                          if marker["race_index"] == race_index and
+                          race.start <= marker["seconds"] <= end),
+                         key=lambda marker: marker["seconds"])
+        children = [(marker["seconds"], 0, "lap", marker) for marker in markers]
+        for hit_index, event in enumerate(timeline.hit_events):
+            if race.start <= event["seconds"] <= end and event["seconds"] < next_start:
+                assigned_hits.add(hit_index)
+                children.append((event["seconds"], 1, "hit", event))
+        if race.finish is not None:
+            children.append((race.finish, 2, "finish", None))
+        for seconds, _, kind, value in sorted(children, key=lambda child: child[:2]):
+            if kind == "lap":
+                entries.append((seconds, f"Lap {value['section']}", race_index,
+                                f"HUD showed {value['section']}/{value['total']} on repeated frames.",
+                                1, "lap"))
+            elif kind == "hit":
+                label = "Fall off track" if value["kind"] == "fall" else "Player hit"
+                tip = ("Coin loss near a pure black frame." if value["kind"] == "fall"
+                       else "Confirmed coin loss; review footage to verify the hit.")
+                level = 2 if any(marker["seconds"] <= seconds for marker in markers) else 1
+                entries.append((seconds, label, race_index, tip, level, "hit"))
+            else:
+                entries.append((seconds, "Finish", race_index, race.review_note, 1, "finish"))
+    extra = [event for index, event in enumerate(timeline.hit_events)
+             if index not in assigned_hits]
+    if extra:
+        entries.append((extra[0]["seconds"], "Other events", None, "", 0, "race"))
+        for event in extra:
+            label = "Fall off track" if event["kind"] == "fall" else "Player hit"
+            entries.append((event["seconds"], label, None,
+                            "Confirmed coin loss outside a detected race.", 1, "hit"))
+    return tuple(entries)
+
+
 class _VerifyThread(QThread):
     """Runs the Gemini API key health check off the main thread."""
     finished = Signal(bool, str)  # (ok, message)
@@ -408,7 +456,7 @@ class MainWindow(QMainWindow):
         details_layout.setSpacing(6)
         self._timeline_list = QListWidget()
         self._timeline_list.setMinimumHeight(120)
-        self._timeline_list.setToolTip("Click a race, hit, held item, or roulette entry to review it.")
+        self._timeline_list.setToolTip("Click a race, lap, hit, or finish to review it.")
         self._timeline_list.itemClicked.connect(self._review_timeline_item)
         details_layout.addWidget(self._timeline_list, stretch=1)
         self._names_group = QGroupBox("Detected results (OCR)")
@@ -644,35 +692,8 @@ class MainWindow(QMainWindow):
                            if width < 1920 or height < 1080 else "")
         preview_note = ("Course preview times are sampled; "
                         if any(race.track != "Result clip" for race in t.races) else "")
-        self._analysis_status.setText(f"{state} · {len(t.races)} races · {len(t.hit_events)} hit events · {len(t.item_held_intervals)} held-item intervals{resolution_note} · Click an entry to review. {preview_note}OCR results need review.")
-        entries_to_show = []
-        for number, race in enumerate(t.races, 1):
-            entries = [(race.start, f"Race {number} · Result clip" if race.track == "Result clip" else
-                        f"Race {number} · {race.track} · Course preview")]
-            if race.finish is not None:
-                entries.append((race.finish, f"    Race {number} · Finish"))
-            if race.results is not None:
-                entries.append((race.results, f"    Race {number} · Results (OCR draft: {len(race.placements)} names)"))
-            for seconds, label in entries:
-                entries_to_show.append((seconds, label, number - 1,
-                                        race.review_note + "\n" + "\n".join(
-                                            f"{place}. {name}" for place, name in race.placements)))
-        for event in t.hit_events:
-            label = "Fall off track" if event["kind"] == "fall" else "Item hit (coin loss)"
-            label += f" · coins {event['before']} → {event['after']}"
-            entries_to_show.append((event["seconds"], label, None,
-                                    "Coin loss near a pure black frame." if event["kind"] == "fall"
-                                    else "Confirmed coin loss; review footage to verify the item hit."))
-        for interval in t.item_held_intervals:
-            name = ITEM_NAMES.get(interval["item"], interval["item"])
-            slot = "Item" if interval["slot"] == "main" else "Pocket"
-            entries_to_show.append((interval["start"], f"{slot} held · {name}", None,
-                                    f"Seen from {timestamp(interval['start'])} to {timestamp(interval['end'])}."))
-        for interval in t.item_spin_intervals:
-            slot = "pocket" if interval["slot"] == "reserve" else "item"
-            entries_to_show.append((interval["start"], f"{slot.title()} roulette · Spinning", None,
-                                    "Item acquired; the roulette has not resolved. The shown icons are not final."))
-        entries = tuple(sorted(entries_to_show, key=lambda entry: entry[0]))
+        self._analysis_status.setText(f"{state} · {len(t.races)} races · {len(t.hit_events)} hit events{resolution_note} · Click an entry to review. {preview_note}OCR results need review.")
+        entries = _review_timeline_entries(t)
         if (entries != getattr(self, "_rendered_timeline_entries", None)
                 or t.source != getattr(self, "_rendered_timeline_source", None)):
             same_source = t.source == getattr(self, "_rendered_timeline_source", None)
@@ -682,11 +703,18 @@ class MainWindow(QMainWindow):
             selected_key = ((selected.data(Qt.ItemDataRole.UserRole), selected.text())
                             if selected else None)
             self._timeline_list.clear()
-            for seconds, label, race_index, tip in entries:
-                item = QListWidgetItem(f"{timestamp(seconds)}  {label}")
+            for seconds, label, race_index, tip, level, kind in entries:
+                item = QListWidgetItem(f"{'    ' * level}{label}  ·  {timestamp(seconds)}")
                 item.setData(Qt.ItemDataRole.UserRole, seconds)
                 item.setData(Qt.ItemDataRole.UserRole + 1, race_index)
                 item.setToolTip(tip)
+                if kind in ("race", "lap"):
+                    font = item.font()
+                    font.setBold(True)
+                    item.setFont(font)
+                item.setSizeHint(QSize(0, 27 if kind == "race" else 22))
+                if kind == "race":
+                    item.setBackground(self._timeline_list.palette().alternateBase())
                 self._timeline_list.addItem(item)
                 if selected_key == (seconds, item.text()):
                     self._timeline_list.setCurrentItem(item)
@@ -1370,7 +1398,7 @@ class MainWindow(QMainWindow):
                   if 0 <= now - event["seconds"] <= 1.5]
         if nearby:
             event = nearby[-1]
-            label = "Fall off track" if event["kind"] == "fall" else "Item hit (coin loss)"
+            label = "Fall off track" if event["kind"] == "fall" else "Player hit"
             self._review_hit.setText(f"Hit event: {label} · coins {event['before']} → {event['after']}")
 
     def _update_review_position(self, frame: np.ndarray | None) -> None:

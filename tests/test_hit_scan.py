@@ -10,9 +10,25 @@ import pytest
 from PySide6.QtWidgets import QApplication
 
 from mktracker.detection.hit_events import is_black_frame
-from mktracker.hit_scan import classify_events, scan_hit_events
+from mktracker.hit_scan import classify_events, classify_lap_markers, scan_hit_events
 from mktracker.ui.main_window import MainWindow
 from mktracker.video_timeline import VideoRace, VideoTimeline
+
+
+def test_lap_markers_require_repeated_forward_reads_within_each_race():
+    races = [VideoRace(0, "First", finish=10), VideoRace(12, "Second", finish=20)]
+    samples = [(1, (1, 3)), (2, (1, 3)),
+               (3, (2, 3)), (4, None), (5, (2, 3)), (6, (2, 3)),
+               (7, (1, 3)), (8, (1, 3)),
+               (13, (1, 5)), (14, (1, 5)),
+               (15, (2, 3)), (16, (2, 3)),
+               (17, (2, 5)), (18, (2, 5))]
+    assert classify_lap_markers(samples, races, 22) == [
+        dict(seconds=1, race_index=0, section=1, total=3),
+        dict(seconds=3, race_index=0, section=2, total=3),
+        dict(seconds=13, race_index=1, section=1, total=5),
+        dict(seconds=17, race_index=1, section=2, total=5),
+    ]
 
 
 def test_pure_black_requires_the_whole_screen():
@@ -114,7 +130,8 @@ def test_scan_persists_events_and_review_seeks(tmp_path, monkeypatch):
     try:
         labels = [window._timeline_list.item(i).text()
                   for i in range(window._timeline_list.count())]
-        assert any("Item hit" in label for label in labels)
+        assert any("Player hit" in label for label in labels)
+        assert not any("coins" in label for label in labels)
         fall = next(window._timeline_list.item(i) for i, label in enumerate(labels)
                     if "Fall off track" in label)
         window._review_timeline_item(fall)

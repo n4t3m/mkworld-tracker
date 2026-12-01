@@ -9,8 +9,39 @@ import numpy as np
 from mktracker.detection.hit_events import CoinLossDetector, HIT_SCAN_VERSION, is_black_frame
 from mktracker.detection.hud_coins import HudCoinReader
 from mktracker.detection.hud_items import HudItemReader
+from mktracker.detection.hud_laps import HudLapReader
 from mktracker.detection.item_events import classify_item_held, classify_spinning
-from mktracker.video_timeline import VideoTimeline
+from mktracker.video_timeline import VideoRace, VideoTimeline
+
+
+def classify_lap_markers(samples: list[tuple[float, tuple[int, int] | None]],
+                         races: list[VideoRace], duration: float) -> list[dict]:
+    """Keep only repeated, advancing lap or checkpoint reads within each race."""
+    markers = []
+    for race_index, race in enumerate(races):
+        next_start = races[race_index + 1].start if race_index + 1 < len(races) else duration
+        end = min(next_start, race.finish if race.finish is not None else duration)
+        previous = None
+        total = None
+        last_section = 0
+        for seconds, value in samples:
+            if seconds < race.start:
+                continue
+            if seconds > end:
+                break
+            if value is None:
+                continue
+            section, count = value
+            if (previous is not None and previous[1] == value
+                    and seconds - previous[0] <= 2
+                    and (total is None or count == total)
+                    and section > last_section):
+                markers.append(dict(seconds=previous[0], race_index=race_index,
+                                    section=section, total=count))
+                total = count
+                last_section = section
+            previous = (seconds, value)
+    return markers
 
 
 def classify_events(samples: list[tuple[float, int | None]],
@@ -81,10 +112,13 @@ def scan_hit_events(timeline: VideoTimeline, *, cancelled=lambda: False,
     coin_step = max(1, round(fps / 2))
     black_step = max(1, round(fps / 8))
     item_step = max(1, round(fps / 4))
+    lap_step = max(1, round(fps))
     reader = HudCoinReader()
     item_reader = HudItemReader()
+    lap_reader = HudLapReader()
     samples: list[tuple[float, int | None]] = []
     item_samples: list[tuple[float, str | None, str | None]] = []
+    lap_samples: list[tuple[float, tuple[int, int] | None]] = []
     spin_changes: list[tuple] = []
     previous_slots = None
     black_times: list[float] = []
@@ -93,7 +127,7 @@ def scan_hit_events(timeline: VideoTimeline, *, cancelled=lambda: False,
     try:
         while not cancelled() and cap.grab():
             index += 1
-            if index % coin_step and index % black_step and index % item_step:
+            if index % coin_step and index % black_step and index % item_step and index % lap_step:
                 continue
             ok, frame = cap.retrieve()
             if not ok:
@@ -105,6 +139,8 @@ def scan_hit_events(timeline: VideoTimeline, *, cancelled=lambda: False,
             was_black = black
             if index % coin_step == 0:
                 samples.append((seconds, None if black else reader.read(frame)))
+            if index % lap_step == 0:
+                lap_samples.append((seconds, None if black else lap_reader.read(frame)))
             if index % item_step == 0:
                 item_samples.append((seconds,
                                      None if black else item_reader.read(frame),
@@ -139,6 +175,7 @@ def scan_hit_events(timeline: VideoTimeline, *, cancelled=lambda: False,
         if cancelled():
             return False
         timeline.hit_events = classify_events(samples, black_times)
+        timeline.lap_markers = classify_lap_markers(lap_samples, timeline.races, timeline.duration)
         timeline.item_spin_intervals = classify_spinning(spin_changes, samples, item_samples)
         timeline.item_held_intervals = classify_item_held(item_samples, timeline.item_spin_intervals)
         timeline.item_events = []
