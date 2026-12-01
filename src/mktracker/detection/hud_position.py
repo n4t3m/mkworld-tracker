@@ -104,6 +104,14 @@ class HudPositionReader:
     def read(self, frame: np.ndarray) -> int | None:
         rank = self._match(position_masks(frame), minimum=.76, margin=.065)
         if rank is not None:
+            # During a blue 11th-place flash, one leading digit can disappear
+            # from the saturated mask while the broader mask still contains
+            # both digits. Do not accept that partial silhouette as 1st.
+            if rank == 1:
+                faded_rank = self._match(position_masks(frame, faded=True),
+                                         minimum=.78, margin=.10)
+                if faded_rank == 11:
+                    return faded_rank
             return rank
         # This is new evidence from the current frame, never a held-over rank.
         # Broader color masks require stronger shape agreement and separation.

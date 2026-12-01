@@ -40,11 +40,19 @@ class HudItemReader:
 
     def __init__(self) -> None:
         self.templates = []
+        self.golden_flash_templates = []
         for path in sorted((Path(__file__).parent / "item_templates").glob("*.png")):
             name = path.stem.split("_", 2)[2]
             image = cv2.imread(str(path))
             if image is not None:
-                self.templates.append((name, self._feature(image)))
+                feature = self._feature(image)
+                if name == "golden_mushroom_flash":
+                    edges = cv2.Canny(cv2.cvtColor(image, cv2.COLOR_BGR2GRAY),
+                                      40, 100)
+                    self.golden_flash_templates.append(
+                        (feature, edges, cv2.dilate(edges, np.ones((3, 3), np.uint8))))
+                else:
+                    self.templates.append((name, feature))
         self.secondary_templates = []
         for path in sorted((Path(__file__).parent / "item_templates_secondary").glob("*.png")):
             name = path.stem.split("_", 2)[2]
@@ -72,6 +80,8 @@ class HudItemReader:
                 mask = cv2.resize(canvas[:, :, 3], (48, 48),
                                   interpolation=cv2.INTER_AREA) > 225
                 self.icon_templates[slot].append((name, feature, mask))
+        self.golden_mask = next((mask for name, _, mask in self.icon_templates["main"]
+                                 if name == "golden_mushroom"), None)
 
     @staticmethod
     def _feature(crop: np.ndarray) -> np.ndarray:
@@ -147,7 +157,27 @@ class HudItemReader:
         matched = self._match(self._feature(crop), self.templates, 15)
         if matched is not None:
             return matched
-        return self._match_icon(crop, "main", self._slot_border_present(frame))
+        border = self._slot_border_present(frame)
+        matched = self._match_icon(crop, "main", border)
+        if matched is not None:
+            return matched
+        # Repeated Golden Mushroom uses briefly wash the icon almost white.
+        # Compare its bright center and crowned outline; the slot background
+        # changes independently during the effect.
+        if self.golden_mask is not None and self.golden_flash_templates:
+            feature = self._feature(crop)
+            edges = cv2.Canny(cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY), 40, 100)
+            dilated = cv2.dilate(edges, np.ones((3, 3), np.uint8))
+            for reference, reference_edges, reference_dilated in self.golden_flash_templates:
+                if float(np.abs(feature - reference)[self.golden_mask].mean()) > 9:
+                    continue
+                precision = (np.count_nonzero(edges & reference_dilated) /
+                             max(1, np.count_nonzero(edges)))
+                recall = (np.count_nonzero(reference_edges & dilated) /
+                          max(1, np.count_nonzero(reference_edges)))
+                if 2 * precision * recall / max(precision + recall, 1e-6) >= .45:
+                    return "golden_mushroom"
+        return None
 
     def read_secondary(self, frame: np.ndarray) -> str | None:
         """Read a known item in the smaller reserve slot, if visible."""

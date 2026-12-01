@@ -104,6 +104,12 @@ def test_blank_frame_and_missing_hud_are_unknown(reader):
     assert reader.read(np.empty((0, 0, 3), np.uint8)) is None
 
 
+def test_blue_eleventh_place_flash_does_not_read_first(reader):
+    for name in ("7k6-race1-73_8.png", "7k6-race1-74_0.png",
+                 "7k6-race1-74_2.png"):
+        assert reader.read(frame_for(name)) == 11
+
+
 def test_position_follows_seek_playback_and_mode_without_affecting_live(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     monkeypatch.setattr(MainWindow, "_start_video_analysis", lambda self: None)
