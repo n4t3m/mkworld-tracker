@@ -1,5 +1,38 @@
-"""Conservative item-use cues from stable recorded HUD readings."""
+"""Recorded item HUD intervals and legacy use-cue helpers."""
 from __future__ import annotations
+
+
+def classify_item_held(samples: list[tuple], spinning: list[dict] = ()) -> list[dict]:
+    """Keep intervals with repeated item readings in either HUD slot."""
+    intervals = []
+    for slot, offset in (("main", 1), ("reserve", 2)):
+        current = None
+        start = end = 0.0
+        count = 0
+
+        def finish() -> None:
+            if current is not None and count >= 2 and end - start >= .2:
+                intervals.append(dict(start=round(start, 3), end=round(end, 3),
+                                      slot=slot, item=current))
+
+        for sample in samples:
+            seconds = sample[0]
+            item = sample[offset] if len(sample) > offset else None
+            if any(interval["slot"] == slot and interval["start"] <= seconds <= interval["end"]
+                   for interval in spinning):
+                item = None
+            if item in (None, "empty", "spinning"):
+                continue
+            if item == current and seconds - end <= .75:
+                end = seconds
+                count += 1
+            else:
+                finish()
+                current = item
+                start = end = seconds
+                count = 1
+        finish()
+    return sorted(intervals, key=lambda interval: (interval["start"], interval["slot"]))
 
 
 _STACKS = {

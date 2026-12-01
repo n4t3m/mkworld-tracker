@@ -198,10 +198,11 @@ single-player Custom Room Video Review. The label updates from the displayed
 frame during playback and direct seeks. A dash means the icon is hidden or
 uncertain; **Empty** means a vacant slot is visible. **Spinning** marks an
 unresolved item roulette, so passing icons are not reported as the item
-received. Video analysis saves roulette intervals and conservative use cues:
-a stack count decreasing, or a known reserve item moving into the main slot,
-confirms a use. An item leaving a visible vacant slot is labeled **possible
-use**. Coin-loss hits and falls suppress nearby use cues. This uses local
+received. Video analysis saves roulette intervals and intervals where an item
+is repeatedly visible in the
+main or reserve slot, and lists when each item was held in the review timeline.
+The timeline does not infer whether an item was used. Two green shells remaining
+from a triple set have their own reading. This uses local
 image comparison and motion changes, without a model or API. Unsupported
 icons, padding layouts and heavily obscured HUDs may show a dash. The bundled
 templates are small HUD crops from four recordings. The retained-footage audit is in

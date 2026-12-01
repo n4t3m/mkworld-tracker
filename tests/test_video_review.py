@@ -146,6 +146,26 @@ def test_analysis_updates_keep_timeline_scroll_and_lower_entries_clickable(video
         window.close()
 
 
+def test_timeline_shows_held_items_without_old_use_cues(video, tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(MainWindow, "_start_video_analysis", lambda self: None)
+    app = QApplication.instance() or QApplication([])
+    window = MainWindow(initial_video=str(video))
+    try:
+        window._timeline.item_events = [dict(seconds=1., item="green_shell", cue="stack_decrease", uses=1)]
+        window._timeline.item_held_intervals = [
+            dict(start=1., end=1.5, slot="main", item="triple_green_shell"),
+            dict(start=1.75, end=2.5, slot="main", item="double_green_shell"),
+        ]
+        window._render_video_timeline()
+        labels = [window._timeline_list.item(i).text() for i in range(window._timeline_list.count())]
+        assert any("Item held · Triple Green Shell" in label for label in labels)
+        assert any("Item held · Two Green Shells" in label for label in labels)
+        assert not any("used" in label.lower() or "left slot" in label.lower() for label in labels)
+    finally:
+        window.close()
+
+
 def test_course_banner_excludes_previous_course_in_free_roam():
     from pathlib import Path
     from mktracker.video_analysis import read_course, has_result_table, has_race_point_differentials

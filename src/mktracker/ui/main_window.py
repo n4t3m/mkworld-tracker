@@ -387,9 +387,6 @@ class MainWindow(QMainWindow):
         hud_row.addWidget(self._review_item, stretch=1)
         outer.addLayout(hud_row)
         event_row = QHBoxLayout()
-        self._review_item_use = QLabel("Item use: —")
-        self._review_item_use.setToolTip("Saved item-use cues near the current video time.")
-        event_row.addWidget(self._review_item_use)
         self._review_hit = QLabel("Hit event: —")
         self._review_hit.setToolTip("Saved coin-loss and fall cues near the current video time.")
         event_row.addWidget(self._review_hit, stretch=1)
@@ -411,7 +408,7 @@ class MainWindow(QMainWindow):
         details_layout.setSpacing(6)
         self._timeline_list = QListWidget()
         self._timeline_list.setMinimumHeight(120)
-        self._timeline_list.setToolTip("Click a race, hit, item use, or roulette entry to review it.")
+        self._timeline_list.setToolTip("Click a race, hit, held item, or roulette entry to review it.")
         self._timeline_list.itemClicked.connect(self._review_timeline_item)
         details_layout.addWidget(self._timeline_list, stretch=1)
         self._names_group = QGroupBox("Detected results (OCR)")
@@ -482,7 +479,6 @@ class MainWindow(QMainWindow):
         self._review_coins.setText("Coins: —")
         self._review_laps.setText("Lap / checkpoint: —")
         self._review_item.setText("Item: —")
-        self._review_item_use.setText("Item use: —")
         self._review_hit.setText("Hit event: —")
         if not self._capture.open_file(path):
             self._set_playback_enabled(False)
@@ -648,7 +644,7 @@ class MainWindow(QMainWindow):
                            if width < 1920 or height < 1080 else "")
         preview_note = ("Course preview times are sampled; "
                         if any(race.track != "Result clip" for race in t.races) else "")
-        self._analysis_status.setText(f"{state} · {len(t.races)} races · {len(t.hit_events)} hit events · {len(t.item_events)} item-use cues{resolution_note} · Click an entry to review. {preview_note}OCR results need review.")
+        self._analysis_status.setText(f"{state} · {len(t.races)} races · {len(t.hit_events)} hit events · {len(t.item_held_intervals)} held-item intervals{resolution_note} · Click an entry to review. {preview_note}OCR results need review.")
         entries_to_show = []
         for number, race in enumerate(t.races, 1):
             entries = [(race.start, f"Race {number} · Result clip" if race.track == "Result clip" else
@@ -667,16 +663,11 @@ class MainWindow(QMainWindow):
             entries_to_show.append((event["seconds"], label, None,
                                     "Coin loss near a pure black frame." if event["kind"] == "fall"
                                     else "Confirmed coin loss; review footage to verify the item hit."))
-        for event in t.item_events:
-            name = ITEM_NAMES.get(event["item"], event["item"])
-            label = (f"Item used · {name}" if event["cue"] in ("stack_decrease", "reserve_promoted") else
-                     f"Item left slot · {name} (possible use)")
-            if event["uses"] > 1:
-                label += f" ×{event['uses']}"
-            tip = ("Stack count decreased while the HUD stayed visible." if event["cue"] == "stack_decrease" else
-                   "The next item moved into the main slot." if event["cue"] == "reserve_promoted" else
-                   "Item disappeared from a visible slot; review footage to confirm use.")
-            entries_to_show.append((event["seconds"], label, None, tip))
+        for interval in t.item_held_intervals:
+            name = ITEM_NAMES.get(interval["item"], interval["item"])
+            slot = "Item" if interval["slot"] == "main" else "Next item"
+            entries_to_show.append((interval["start"], f"{slot} held · {name}", None,
+                                    f"Seen from {timestamp(interval['start'])} to {timestamp(interval['end'])}."))
         for interval in t.item_spin_intervals:
             slot = "next item" if interval["slot"] == "reserve" else "item"
             entries_to_show.append((interval["start"], f"{slot.title()} roulette · Spinning", None,
@@ -1372,7 +1363,6 @@ class MainWindow(QMainWindow):
 
     def _update_review_hit(self) -> None:
         self._review_hit.setText("Hit event: —")
-        self._review_item_use.setText("Item use: —")
         if self._review_mode_combo.currentText() != "Custom Room" or not self._timeline:
             return
         now = self._capture.position
@@ -1382,13 +1372,6 @@ class MainWindow(QMainWindow):
             event = nearby[-1]
             label = "Fall off track" if event["kind"] == "fall" else "Item hit (coin loss)"
             self._review_hit.setText(f"Hit event: {label} · coins {event['before']} → {event['after']}")
-        item_nearby = [event for event in self._timeline.item_events
-                       if 0 <= now - event["seconds"] <= 1.5]
-        if item_nearby:
-            event = item_nearby[-1]
-            name = ITEM_NAMES.get(event["item"], event["item"])
-            qualifier = "used" if event["cue"] in ("stack_decrease", "reserve_promoted") else "left slot (possible use)"
-            self._review_item_use.setText(f"Item use: {name} {qualifier}")
 
     def _update_review_position(self, frame: np.ndarray | None) -> None:
         rank = None

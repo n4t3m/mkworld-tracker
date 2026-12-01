@@ -9,7 +9,7 @@ import numpy as np
 from mktracker.detection.hit_events import CoinLossDetector, HIT_SCAN_VERSION, is_black_frame
 from mktracker.detection.hud_coins import HudCoinReader
 from mktracker.detection.hud_items import HudItemReader
-from mktracker.detection.item_events import classify_item_usages, classify_spinning
+from mktracker.detection.item_events import classify_item_held, classify_spinning
 from mktracker.video_timeline import VideoTimeline
 
 
@@ -140,8 +140,8 @@ def scan_hit_events(timeline: VideoTimeline, *, cancelled=lambda: False,
             return False
         timeline.hit_events = classify_events(samples, black_times)
         timeline.item_spin_intervals = classify_spinning(spin_changes, samples, item_samples)
-        timeline.item_events = classify_item_usages(item_samples, timeline.hit_events,
-                                                   timeline.item_spin_intervals, samples)
+        timeline.item_held_intervals = classify_item_held(item_samples, timeline.item_spin_intervals)
+        timeline.item_events = []
         timeline.hit_scan_version = HIT_SCAN_VERSION
         timeline.hit_scanned_until = timeline.duration
         timeline.save()

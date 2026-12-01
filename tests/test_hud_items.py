@@ -11,7 +11,7 @@ import pytest
 from PySide6.QtWidgets import QApplication
 
 from mktracker.detection.hud_items import HudItemReader
-from mktracker.detection.item_events import classify_item_usages, classify_spinning
+from mktracker.detection.item_events import classify_item_held, classify_item_usages, classify_spinning
 from mktracker.hit_scan import classify_events
 from mktracker.ui.main_window import MainWindow
 
@@ -48,6 +48,23 @@ def test_reserve_item_and_unresolved_question_block():
         crop = cv2.imread(str(FIXTURES / file))
         frame[:crop.shape[0], :crop.shape[1]] = crop
         assert reader.read_secondary(frame) == expected
+
+
+def test_held_item_intervals_follow_shell_count_without_use_claims():
+    samples = [(0., "triple_green_shell", "mushroom"),
+               (.25, "triple_green_shell", "mushroom"),
+               (.5, None, "mushroom"),
+               (.75, "double_green_shell", "mushroom"),
+               (1., "double_green_shell", "mushroom"),
+               (1.25, None, None),
+               (1.5, "green_shell", "mushroom"),
+               (1.75, "green_shell", "mushroom")]
+    assert classify_item_held(samples) == [
+        dict(start=0., end=.25, slot="main", item="triple_green_shell"),
+        dict(start=0., end=1.75, slot="reserve", item="mushroom"),
+        dict(start=.75, end=1., slot="main", item="double_green_shell"),
+        dict(start=1.5, end=1.75, slot="main", item="green_shell"),
+    ]
 
 
 def test_stack_uses_and_sustained_vacant_slot():

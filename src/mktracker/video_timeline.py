@@ -40,6 +40,7 @@ class VideoTimeline:
     hit_scanned_until: float = 0.0
     item_events: list[dict] = field(default_factory=list)
     item_spin_intervals: list[dict] = field(default_factory=list)
+    item_held_intervals: list[dict] = field(default_factory=list)
 
     @classmethod
     def create(cls, source: str, duration: float) -> VideoTimeline:
