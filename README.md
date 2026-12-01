@@ -168,6 +168,8 @@ It is connected only to Video Review, not live tracking, and does not yet save
 a position history to the timeline.
 Video Review previews 60 fps sources at up to 30 displayed frames per second
 while following the source clock, so HUD matching does not slow playback.
+The review timeline and names sit beside the video to preserve preview height;
+**Hide details** expands the video area when reviewing a frame closely.
 
 **Coins** reads the current frame's two-digit counter locally in Custom Room
 Video Review. It finds the coin icon in the lower-left region and uses its
