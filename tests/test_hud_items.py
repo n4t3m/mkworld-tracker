@@ -10,7 +10,7 @@ import numpy as np
 import pytest
 from PySide6.QtWidgets import QApplication
 
-from mktracker.detection.hud_items import HudItemReader
+from mktracker.detection.hud_items import HudItemReader, ITEM_NAMES
 from mktracker.detection.item_events import classify_item_held, classify_item_usages, classify_spinning
 from mktracker.hit_scan import classify_events
 from mktracker.ui.main_window import MainWindow
@@ -26,6 +26,39 @@ def test_held_out_item_hud(case):
     frame = np.zeros((1080, 1920, 3), np.uint8)
     frame[:crop.shape[0], :crop.shape[1]] = crop
     assert HudItemReader().read(frame) == case["item"]
+
+
+def test_all_decoded_item_icons_are_readable_in_both_slots():
+    icons = Path(__file__).parents[1] / "src/mktracker/detection/item_icons"
+    food = Path(__file__).parents[1] / "src/mktracker/detection/item_food_icons"
+    numbered = sorted(icons.glob("*.png"))
+    food_variants = sorted(food.glob("*.png"))
+    assert {path.stem.split("_", 1)[0] for path in numbered} == {
+        "000", "001", "002", "003", "004", "005", "006", "007", "008", "009",
+        "010", "011", "013", "014", "016", "022", "025", "026", "027", "028",
+        "031", "032", "034", "038", "039", "040", "041", "100", "101", "102", "103",
+    }
+    assert len(food_variants) == 63
+    assert {path.stem.split("_", 1)[1] for path in numbered} | {"dash_food"} == set(ITEM_NAMES)
+    base = cv2.imread(str(FIXTURES / "7k6Q_2035.png"))
+    reader = HudItemReader()
+    for slot in ("main", "reserve"):
+        size, dx, dy, sx, sy, width = ((188, -14, -22, 235, 60, 165) if slot == "main"
+                                       else (108, -3, -6, 100, 50, 105))
+        for path in numbered + food_variants:
+            frame = np.zeros((1080, 1920, 3), np.uint8)
+            frame[:base.shape[0], :base.shape[1]] = base
+            icon = cv2.imread(str(path), cv2.IMREAD_UNCHANGED)
+            scaled = cv2.resize(icon, (size, size), interpolation=cv2.INTER_AREA)
+            x0, y0 = max(dx, 0), max(dy, 0)
+            x1, y1 = min(dx + size, width), min(dy + size, width)
+            patch = frame[sy+y0:sy+y1, sx+x0:sx+x1]
+            overlay = scaled[y0-dy:y1-dy, x0-dx:x1-dx]
+            alpha = overlay[:, :, 3:4].astype(np.float32) / 255
+            patch[:] = np.clip(patch * (1-alpha) + overlay[:, :, :3] * alpha, 0, 255)
+            expected = ("dash_food" if path.parent == food else path.stem.split("_", 1)[1])
+            actual = reader.read(frame) if slot == "main" else reader.read_secondary(frame)
+            assert actual == expected, (slot, path.name, actual)
 
 
 def test_hidden_and_unsupported_frames_do_not_retain_item():
@@ -44,7 +77,11 @@ def test_reserve_item_and_unresolved_question_block():
     reader = HudItemReader()
     frame = np.zeros((1080, 1920, 3), np.uint8)
     for file, expected in (("7k6Q_125.png", "triple_mushroom"),
-                           ("7k6Q_65.png", "spinning")):
+                           ("7k6Q_65.png", "spinning"),
+                           ("7k6Q_352.png", "bullet_bill"),
+                           ("7k6Q_1044.png", "feather"),
+                           ("7k6Q_1340.png", "kamek"),
+                           ("7k6Q_1500.png", "coin")):
         crop = cv2.imread(str(FIXTURES / file))
         frame[:crop.shape[0], :crop.shape[1]] = crop
         assert reader.read_secondary(frame) == expected

@@ -12,6 +12,36 @@
     "item": "double_green_shell"
   },
   {
+    "file": "7k6Q_442.png",
+    "source": "7k6QDmnN4dM",
+    "seconds": 442,
+    "item": "bob_omb"
+  },
+  {
+    "file": "7k6Q_1144.png",
+    "source": "7k6QDmnN4dM",
+    "seconds": 1144,
+    "item": "bob_omb"
+  },
+  {
+    "file": "7k6Q_2712.png",
+    "source": "7k6QDmnN4dM",
+    "seconds": 2712,
+    "item": "coin_shell"
+  },
+  {
+    "file": "Lqli_618_flash.png",
+    "source": "LqlieVEXISo",
+    "seconds": 618,
+    "item": null
+  },
+  {"file": "Lqli_64.png", "source": "LqlieVEXISo", "seconds": 64, "item": "feather"},
+  {"file": "Lqli_334.png", "source": "LqlieVEXISo", "seconds": 334, "item": "fire_flower"},
+  {"file": "Lqli_1872.png", "source": "LqlieVEXISo", "seconds": 1872, "item": "coin"},
+  {"file": "Lqli_2026.png", "source": "LqlieVEXISo", "seconds": 2026, "item": "boomerang_flower"},
+  {"file": "Lqli_2712.png", "source": "LqlieVEXISo", "seconds": 2712, "item": "double_banana"},
+  {"file": "jYHt_736.png", "source": "jYHt5wIuQGM", "seconds": 736, "item": "double_red_shell"},
+  {
     "file": "7k6Q_127p5.png",
     "source": "7k6QDmnN4dM",
     "seconds": 127.5,

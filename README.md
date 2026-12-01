@@ -199,14 +199,14 @@ frame during playback and direct seeks. A dash means the icon is hidden or
 uncertain; **Empty** means a vacant slot is visible. **Spinning** marks an
 unresolved item roulette, so passing icons are not reported as the item
 received. Video analysis saves roulette intervals and intervals where an item
-is repeatedly visible in the
-main or reserve slot, and lists when each item was held in the review timeline.
-The timeline does not infer whether an item was used. Two green shells remaining
-from a triple set have their own reading. This uses local
-image comparison and motion changes, without a model or API. Unsupported
-icons, padding layouts and heavily obscured HUDs may show a dash. The bundled
-templates are small HUD crops from four recordings. The retained-footage audit is in
-[item-loss validation](docs/item-loss-validation.md).
+is repeatedly visible in the main or reserve slot, and lists when each item
+was held in the review timeline. The timeline does not infer whether an item
+was used. The reader covers the 31 numbered item-icon appearances and Dash
+Food illustrations in the current HUD artwork, including two-item states.
+It uses local image comparison and motion changes, without a model or API.
+Hidden, heavily obscured, or unfamiliar HUD layouts may show a dash. See the
+[item icon inventory](docs/item-asset-inventory.md) and
+[retained-footage audit](docs/item-loss-validation.md).
 
 **Hit events** are found during Custom Room video analysis using confirmed
 two- or three-coin drops (or a drop to zero from one coin). A nearly pure-black

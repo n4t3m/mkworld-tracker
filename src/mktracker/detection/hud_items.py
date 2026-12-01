@@ -8,16 +8,23 @@ import numpy as np
 
 
 ITEM_NAMES = {
-    "banana": "Banana", "triple_banana": "Triple Banana",
+    "banana": "Banana", "double_banana": "Two Bananas",
+    "triple_banana": "Triple Banana",
     "blooper": "Blooper", "boo": "Boo", "bullet_bill": "Bullet Bill",
+    "bob_omb": "Bob-omb", "boomerang_flower": "Boomerang Flower",
+    "coin": "Coin", "coin_shell": "Coin Shell",
+    "dash_food": "Dash Food",
     "double_mushroom": "Double Mushroom", "triple_mushroom": "Triple Mushroom",
+    "double_red_shell": "Two Red Shells",
+    "fire_flower": "Fire Flower", "feather": "Feather",
     "golden_mushroom": "Golden Mushroom",
     "green_shell": "Green Shell", "double_green_shell": "Two Green Shells",
     "triple_green_shell": "Triple Green Shell",
-    "hammer": "Hammer",
+    "hammer": "Hammer", "kamek": "Kamek", "question_block": "? Block",
     "ice_flower": "Ice Flower", "lightning": "Lightning",
     "mega_mushroom": "Mega Mushroom", "mushroom": "Mushroom",
-    "red_shell": "Red Shell", "triple_red_shell": "Triple Red Shell",
+    "red_shell": "Red Shell", "spiny_shell": "Spiny Shell",
+    "triple_red_shell": "Triple Red Shell",
     "star": "Star", "super_horn": "Super Horn",
 }
 
@@ -25,10 +32,10 @@ ITEM_NAMES = {
 class HudItemReader:
     """Read the large, upper-left item slot in 1080p single-player footage.
 
-    Templates are real icon crops from separate recordings. A reading requires
-    both the cyan slot edge and a close, unambiguous appearance match. Unknown
-    icons and hidden HUDs return None; a visible, dark vacant slot returns
-    ``empty``. No state is carried between frames or seeks.
+    Held-out HUD crops and compact icon references cover the known slot art.
+    A reading requires a close, unambiguous appearance match. Hidden or
+    uncertain icons return None; a visible, dark vacant slot returns ``empty``.
+    No state is carried between frames or seeks.
     """
 
     def __init__(self) -> None:
@@ -44,6 +51,27 @@ class HudItemReader:
             image = cv2.imread(str(path))
             if image is not None:
                 self.secondary_templates.append((name, self._feature(image)))
+        self.icon_templates = {slot: [] for slot in ("main", "reserve")}
+        icon_paths = (sorted((Path(__file__).parent / "item_icons").glob("*.png")) +
+                      sorted((Path(__file__).parent / "item_food_icons").glob("*.png")))
+        for path in icon_paths:
+            name = ("dash_food" if path.parent.name == "item_food_icons" else
+                    path.stem.split("_", 1)[1])
+            icon = cv2.imread(str(path), cv2.IMREAD_UNCHANGED)
+            if icon is None or icon.shape[2] != 4:
+                continue
+            for slot, (size, dx, dy) in {
+                "main": (188, -14, -22), "reserve": (170, -5, -10),
+            }.items():
+                scaled = cv2.resize(icon, (size, size), interpolation=cv2.INTER_AREA)
+                canvas = np.zeros((165, 165, 4), np.uint8)
+                x0, y0 = max(dx, 0), max(dy, 0)
+                x1, y1 = min(dx + size, 165), min(dy + size, 165)
+                canvas[y0:y1, x0:x1] = scaled[y0-dy:y1-dy, x0-dx:x1-dx]
+                feature = self._feature(canvas[:, :, :3])
+                mask = cv2.resize(canvas[:, :, 3], (48, 48),
+                                  interpolation=cv2.INTER_AREA) > 225
+                self.icon_templates[slot].append((name, feature, mask))
 
     @staticmethod
     def _feature(crop: np.ndarray) -> np.ndarray:
@@ -60,6 +88,23 @@ class HudItemReader:
         best_score, best_name = scores[0]
         other = min((score for score, name in scores if name != best_name), default=100.)
         return best_name if other - best_score >= 3.5 else None
+
+    def _match_icon(self, crop: np.ndarray, slot: str, border: bool = True) -> str | None:
+        feature = self._feature(crop)
+        scores = sorted((float(np.abs(feature - reference)[mask].mean()), name)
+                        for name, reference, mask in self.icon_templates[slot])
+        if not scores:
+            return None
+        best_score, best_name = scores[0]
+        if best_score > (21 if slot == "main" else 20):
+            return None
+        # Flashing white loss silhouettes can resemble the pale food artwork.
+        if best_name == "dash_food" and best_score > 12:
+            return None
+        if not border and best_score > 12:
+            return None
+        other = min((score for score, name in scores if name != best_name), default=100.)
+        return best_name if other - best_score >= 5 else None
 
     @staticmethod
     def _slot_border_present(frame: np.ndarray) -> bool:
@@ -99,7 +144,10 @@ class HudItemReader:
                 and value.mean() < 85 and (value > 110).mean() < .22
                 and self._slot_border_present(frame)):
             return "empty"
-        return self._match(self._feature(crop), self.templates, 15)
+        matched = self._match(self._feature(crop), self.templates, 15)
+        if matched is not None:
+            return matched
+        return self._match_icon(crop, "main", self._slot_border_present(frame))
 
     def read_secondary(self, frame: np.ndarray) -> str | None:
         """Read a known item in the smaller reserve slot, if visible."""
@@ -111,4 +159,8 @@ class HudItemReader:
         crop = frame[y0:y1, x0:x1]
         if crop.shape[0] < 40 or crop.shape[1] < 40:
             return None
-        return self._match(self._feature(crop), self.secondary_templates, 16)
+        matched = self._match(self._feature(crop), self.secondary_templates, 16)
+        if matched is not None:
+            return matched
+        return self._match_icon(cv2.resize(crop, (165, 165),
+                                           interpolation=cv2.INTER_AREA), "reserve")
