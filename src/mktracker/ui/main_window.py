@@ -40,6 +40,7 @@ from mktracker.detection.match_settings import MatchSettings
 from mktracker.detection.hud_position import HudPositionReader
 from mktracker.detection.hud_coins import HudCoinReader
 from mktracker.detection.hud_laps import HudLapReader
+from mktracker.detection.hud_items import HudItemReader, ITEM_NAMES
 from mktracker.detection.hit_events import HIT_SCAN_VERSION
 from mktracker.hit_scan import scan_hit_events
 from mktracker.discord_webhook import (
@@ -197,6 +198,7 @@ class MainWindow(QMainWindow):
         self._position_reader = HudPositionReader()
         self._coin_reader = HudCoinReader()
         self._lap_reader = HudLapReader()
+        self._item_reader = HudItemReader()
 
         self._build_ui()
         if not initial_video:
@@ -373,6 +375,13 @@ class MainWindow(QMainWindow):
         self._review_laps.setStyleSheet("font-size: 18px; font-weight: bold; padding: 4px;")
         self._review_laps.setToolTip("Current lap or checkpoint fraction read from this frame. A dash means the HUD is hidden or uncertain.")
         outer.addWidget(self._review_laps)
+        self._review_item = QLabel("Item: —")
+        self._review_item.setStyleSheet("font-size: 18px; font-weight: bold; padding: 4px;")
+        self._review_item.setToolTip("Current main item slot. A dash means hidden or uncertain; Empty means a visible vacant slot.")
+        outer.addWidget(self._review_item)
+        self._review_item_use = QLabel("Item use: —")
+        self._review_item_use.setToolTip("Saved item-use cues near the current video time.")
+        outer.addWidget(self._review_item_use)
         self._review_hit = QLabel("Hit event: —")
         self._review_hit.setToolTip("Saved coin-loss and fall cues near the current video time.")
         outer.addWidget(self._review_hit)
@@ -449,6 +458,8 @@ class MainWindow(QMainWindow):
         self._review_position.setText("Race position: —")
         self._review_coins.setText("Coins: —")
         self._review_laps.setText("Lap / checkpoint: —")
+        self._review_item.setText("Item: —")
+        self._review_item_use.setText("Item use: —")
         self._review_hit.setText("Hit event: —")
         if not self._capture.open_file(path):
             self._set_playback_enabled(False)
@@ -526,14 +537,14 @@ class MainWindow(QMainWindow):
         self._analysis_progress.setRange(0, 1000)
         self._analysis_progress.setValue(0)
         self._analysis_progress.setFormat("%p% · Refreshing names…" if names_only else
-                                          "%p% · Scanning hit cues…" if scan_only else
+                                          "%p% · Scanning HUD cues…" if scan_only else
                                           "%p% analyzed · Starting…")
         self._analysis_progress.show()
         self._review_mode_combo.setEnabled(False)
         self._analyze_btn.setEnabled(False)
         self._refresh_names_btn.setEnabled(scan_only and bool(self._timeline and self._timeline.races))
         self._analysis_status.setText("Refreshing saved race names…" if names_only else
-                                      "Scanning video for coin-loss hits and falls…" if scan_only else
+                                      "Scanning video for hit and item cues…" if scan_only else
                                       "Analyzing video locally… You can play, pause, and seek while analysis runs.")
 
     def _on_name_progress(self, completed: int, total: int) -> None:
@@ -576,6 +587,8 @@ class MainWindow(QMainWindow):
             return
         self._timeline = timeline
         self._render_video_timeline()
+        if self._paused:
+            self._update_review_position(self._last_frame)
 
     def _render_video_timeline(self) -> None:
         self._timeline_list.clear()
@@ -593,14 +606,14 @@ class MainWindow(QMainWindow):
                      min(999, max(0, int(1000 * t.analyzed_until / t.duration))))
             self._analysis_progress.setValue(value)
             self._analysis_progress.setFormat(
-                "%p% · Scanning hit cues" if scanning_hits else
+                "%p% · Scanning HUD cues" if scanning_hits else
                 "100% · Analysis complete" if t.complete else
                 f"%p% analyzed · {timestamp(t.analyzed_until)} / {timestamp(t.duration)}"
             )
         else:
             self._analysis_progress.setRange(0, 0)
             self._analysis_progress.setFormat("Analyzing…")
-        state = (f"Scanning hit cues through {timestamp(t.hit_scanned_until)} / {timestamp(t.duration)}"
+        state = (f"Scanning HUD cues through {timestamp(t.hit_scanned_until)} / {timestamp(t.duration)}"
                  if scanning_hits else "Analysis complete" if t.complete else
                  f"Analyzed through {timestamp(t.analyzed_until)} / {timestamp(t.duration)}")
         width, height = self._capture.resolution
@@ -608,7 +621,7 @@ class MainWindow(QMainWindow):
                            if width < 1920 or height < 1080 else "")
         preview_note = ("Course preview times are sampled; "
                         if any(race.track != "Result clip" for race in t.races) else "")
-        self._analysis_status.setText(f"{state} · {len(t.races)} races · {len(t.hit_events)} hit events{resolution_note} · Click an entry to review. {preview_note}OCR results need review.")
+        self._analysis_status.setText(f"{state} · {len(t.races)} races · {len(t.hit_events)} hit events · {len(t.item_events)} item-use cues{resolution_note} · Click an entry to review. {preview_note}OCR results need review.")
         entries_to_show = []
         for number, race in enumerate(t.races, 1):
             entries = [(race.start, f"Race {number} · Result clip" if race.track == "Result clip" else
@@ -627,6 +640,20 @@ class MainWindow(QMainWindow):
             entries_to_show.append((event["seconds"], label, None,
                                     "Coin loss near a pure black frame." if event["kind"] == "fall"
                                     else "Confirmed coin loss; review footage to verify the item hit."))
+        for event in t.item_events:
+            name = ITEM_NAMES.get(event["item"], event["item"])
+            label = (f"Item used · {name}" if event["cue"] in ("stack_decrease", "reserve_promoted") else
+                     f"Item left slot · {name} (possible use)")
+            if event["uses"] > 1:
+                label += f" ×{event['uses']}"
+            tip = ("Stack count decreased while the HUD stayed visible." if event["cue"] == "stack_decrease" else
+                   "The next item moved into the main slot." if event["cue"] == "reserve_promoted" else
+                   "Item disappeared from a visible slot; review footage to confirm use.")
+            entries_to_show.append((event["seconds"], label, None, tip))
+        for interval in t.item_spin_intervals:
+            slot = "next item" if interval["slot"] == "reserve" else "item"
+            entries_to_show.append((interval["start"], f"{slot.title()} roulette · Spinning", None,
+                                    "Item acquired; the roulette has not resolved. The shown icons are not final."))
         for seconds, label, race_index, tip in sorted(entries_to_show, key=lambda entry: entry[0]):
             item = QListWidgetItem(f"{timestamp(seconds)}  {label}")
             item.setData(Qt.ItemDataRole.UserRole, seconds)
@@ -1303,6 +1330,7 @@ class MainWindow(QMainWindow):
 
     def _update_review_hit(self) -> None:
         self._review_hit.setText("Hit event: —")
+        self._review_item_use.setText("Item use: —")
         if self._review_mode_combo.currentText() != "Custom Room" or not self._timeline:
             return
         now = self._capture.position
@@ -1312,15 +1340,36 @@ class MainWindow(QMainWindow):
             event = nearby[-1]
             label = "Fall off track" if event["kind"] == "fall" else "Item hit (coin loss)"
             self._review_hit.setText(f"Hit event: {label} · coins {event['before']} → {event['after']}")
+        item_nearby = [event for event in self._timeline.item_events
+                       if 0 <= now - event["seconds"] <= 1.5]
+        if item_nearby:
+            event = item_nearby[-1]
+            name = ITEM_NAMES.get(event["item"], event["item"])
+            qualifier = "used" if event["cue"] in ("stack_decrease", "reserve_promoted") else "left slot (possible use)"
+            self._review_item_use.setText(f"Item use: {name} {qualifier}")
 
     def _update_review_position(self, frame: np.ndarray | None) -> None:
         rank = None
         coins = None
         laps = None
+        item = None
+        reserve = None
         if frame is not None and self._review_mode_combo.currentText() == "Custom Room":
             rank = self._position_reader.read(frame)
             coins = self._coin_reader.read(frame)
             laps = self._lap_reader.read(frame)
+            item = self._item_reader.read(frame)
+            reserve = self._item_reader.read_secondary(frame)
+            if item == "empty" and coins is None:
+                item = None
+            if self._timeline:
+                now = self._capture.position
+                for interval in self._timeline.item_spin_intervals:
+                    if interval["start"] <= now <= interval["end"]:
+                        if interval["slot"] == "main":
+                            item = "spinning"
+                        else:
+                            reserve = "spinning"
         suffix = ("th" if rank is None or 10 <= rank % 100 <= 20
                   else {1: "st", 2: "nd", 3: "rd"}.get(rank % 10, "th"))
         value = f"{rank}{suffix}" if rank is not None else "—"
@@ -1328,6 +1377,10 @@ class MainWindow(QMainWindow):
         self._review_coins.setText(f"Coins: {coins if coins is not None else '—'}")
         self._review_laps.setText(f"Lap / checkpoint: {laps[0]}/{laps[1]}" if laps is not None
                                   else "Lap / checkpoint: —")
+        def label(value):
+            return ITEM_NAMES.get(value, "Spinning" if value == "spinning" else
+                                  "Empty" if value == "empty" else "—")
+        self._review_item.setText(f"Item: {label(item)} · Next: {label(reserve)}")
 
     def _update_live_frame(self) -> None:
         frame = self._live_capture.read_frame()

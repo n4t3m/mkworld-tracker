@@ -1,12 +1,15 @@
-"""Deterministic, recorded-video coin-loss and fall cues."""
+"""Deterministic, recorded-video hit, fall, and item HUD cues."""
 from __future__ import annotations
 
 from dataclasses import asdict
 
 import cv2
+import numpy as np
 
 from mktracker.detection.hit_events import CoinLossDetector, HIT_SCAN_VERSION, is_black_frame
 from mktracker.detection.hud_coins import HudCoinReader
+from mktracker.detection.hud_items import HudItemReader
+from mktracker.detection.item_events import classify_item_usages, classify_spinning
 from mktracker.video_timeline import VideoTimeline
 
 
@@ -77,15 +80,20 @@ def scan_hit_events(timeline: VideoTimeline, *, cancelled=lambda: False,
     fps = cap.get(cv2.CAP_PROP_FPS) or 30
     coin_step = max(1, round(fps / 2))
     black_step = max(1, round(fps / 8))
+    item_step = max(1, round(fps / 4))
     reader = HudCoinReader()
+    item_reader = HudItemReader()
     samples: list[tuple[float, int | None]] = []
+    item_samples: list[tuple[float, str | None, str | None]] = []
+    spin_changes: list[tuple] = []
+    previous_slots = None
     black_times: list[float] = []
     was_black = False
     index = -1
     try:
         while not cancelled() and cap.grab():
             index += 1
-            if index % coin_step and index % black_step:
+            if index % coin_step and index % black_step and index % item_step:
                 continue
             ok, frame = cap.retrieve()
             if not ok:
@@ -97,12 +105,43 @@ def scan_hit_events(timeline: VideoTimeline, *, cancelled=lambda: False,
             was_black = black
             if index % coin_step == 0:
                 samples.append((seconds, None if black else reader.read(frame)))
+            if index % item_step == 0:
+                item_samples.append((seconds,
+                                     None if black else item_reader.read(frame),
+                                     None if black else item_reader.read_secondary(frame)))
+            if index % black_step == 0:
+                if black:
+                    previous_slots = None
+                else:
+                    height, width = frame.shape[:2]
+                    slots = []
+                    edges = []
+                    for x0, x1, y0, y1 in ((250, 385, 75, 205), (110, 195, 60, 145)):
+                        region = frame[round(y0 * height / 1080):round(y1 * height / 1080),
+                                       round(x0 * width / 1920):round(x1 * width / 1920)]
+                        small = cv2.resize(region, (32, 32), interpolation=cv2.INTER_AREA)
+                        slots.append(cv2.cvtColor(small, cv2.COLOR_BGR2LAB).astype(np.int16))
+                    for x0, x1, y0, y1 in ((235, 400, 60, 225), (100, 205, 50, 155)):
+                        region = frame[round(y0 * height / 1080):round(y1 * height / 1080),
+                                       round(x0 * width / 1920):round(x1 * width / 1920)]
+                        hsv = cv2.cvtColor(region, cv2.COLOR_BGR2HSV)
+                        h, w = hsv.shape[:2]
+                        edge = hsv[round(.12 * h):round(.88 * h), round(.93 * w):]
+                        edges.append(float(((edge[:, :, 0] >= 80) & (edge[:, :, 0] <= 115)
+                                            & (edge[:, :, 1] >= 50)).mean()))
+                    differences = ([float(np.abs(a - b).mean()) for a, b in zip(slots, previous_slots)]
+                                   if previous_slots is not None else [0., 0.])
+                    spin_changes.append((seconds, *differences, *edges))
+                    previous_slots = slots
             if index % max(1, round(fps * 5)) == 0:
                 timeline.hit_scanned_until = seconds
                 progress(timeline)
         if cancelled():
             return False
         timeline.hit_events = classify_events(samples, black_times)
+        timeline.item_spin_intervals = classify_spinning(spin_changes, samples, item_samples)
+        timeline.item_events = classify_item_usages(item_samples, timeline.hit_events,
+                                                   timeline.item_spin_intervals, samples)
         timeline.hit_scan_version = HIT_SCAN_VERSION
         timeline.hit_scanned_until = timeline.duration
         timeline.save()

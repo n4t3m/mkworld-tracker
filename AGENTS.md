@@ -15,7 +15,9 @@ paths; current source and this handoff take precedence over those descriptions.
   work. Coin count is also implemented only in Video Review for blue/red
   single-player colored/neutral HUDs (0–20). Lap/checkpoint fractions are
   implemented only in Video Review for single-player full-screen HUDs;
-  item reading is not implemented.
+  item and item-use reading is implemented only in Video Review for the
+  single-player full-screen item slots. Roulette is shown as Spinning until
+  resolved; unknown icons show a dash.
 - The position is read from each displayed frame, including direct seeks while
   paused. It is not saved as a time series. Missing/ambiguous evidence shows a
   dash; do not silently retain the last position across hidden HUDs or seeks.
@@ -36,6 +38,14 @@ paths; current source and this handoff take precedence over those descriptions.
   coin-icon anchor and bundled digit shapes; unknown HUDs show a dash.
   `tests/test_hud_laps.py` covers blue/red/neutral 3-, 4-, 5-, and 6-section HUDs,
   hidden panels, capture padding, resizing, direct seeks and mode changes.
+- `src/mktracker/detection/hud_items.py`, `item_templates/`, and
+  `item_templates_secondary/`: local item-slot reads from real HUD crops.
+  The main and reserve slots are read independently; hidden or unsupported
+  icons remain unknown. `item_events.py` confirms stack decreases and reserve
+  promotion, labels sustained item departures as possible uses, and detects
+  unresolved roulette from rapid icon cycling. The scan is cached with hit
+  cues in `hit_scan.py`; `tests/test_hud_items.py` contains held-out crops and
+  labeled spin/negative traces. These use no model or API.
 
 - `src/mktracker/detection/hud_position.py`: local position shape matching. The
   search covers the lower-right 35% in each dimension; numeral/suffix alignment
@@ -48,7 +58,7 @@ paths; current source and this handoff take precedence over those descriptions.
 - `src/mktracker/detection/position_templates/`: bundled 1st–24th silhouettes
   and neutral 2nd/3rd edge templates, with their provenance. These must remain
   available in installed packages.
-- `src/mktracker/ui/main_window.py`: Video Review position, coin and lap labels, playback,
+- `src/mktracker/ui/main_window.py`: Video Review position, coin, lap and item labels, playback,
   seeking, independent live capture and background video-analysis thread.
 - `src/mktracker/video_analysis.py`: recorded race boundaries and result-name
   analysis. `video_timeline.py`: cached race metadata, independent of playback.

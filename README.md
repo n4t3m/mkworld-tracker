@@ -191,6 +191,19 @@ without a recording-specific crop. It is local and does not save a lap history
 or affect Live View. Other HUD layouts and frames without the coin anchor can
 remain unknown.
 
+**Items** reads the large current-item slot and smaller reserve slot in
+single-player Custom Room Video Review. The label updates from the displayed
+frame during playback and direct seeks. A dash means the icon is hidden or
+uncertain; **Empty** means a vacant slot is visible. **Spinning** marks an
+unresolved item roulette, so passing icons are not reported as the item
+received. Video analysis saves roulette intervals and conservative use cues:
+a stack count decreasing, or a known reserve item moving into the main slot,
+confirms a use. An item leaving a visible vacant slot is labeled **possible
+use**. Coin-loss hits and falls suppress nearby use cues. This uses local
+image comparison and motion changes, without a model or API. Unsupported
+icons, padding layouts and heavily obscured HUDs may show a dash. The bundled
+templates are small HUD crops from four recordings.
+
 **Hit events** are found during Custom Room video analysis using confirmed
 two- or three-coin drops (or a drop to zero from one coin). A nearly pure-black
 full frame anchors a **Fall off track** when stable coin counts show a loss

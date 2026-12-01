@@ -5,7 +5,7 @@ import cv2
 import numpy as np
 
 
-HIT_SCAN_VERSION = 2
+HIT_SCAN_VERSION = 4
 
 
 def is_black_frame(frame: np.ndarray) -> bool:
