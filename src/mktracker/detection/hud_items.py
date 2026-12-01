@@ -60,6 +60,23 @@ class HudItemReader:
         other = min((score for score, name in scores if name != best_name), default=100.)
         return best_name if other - best_score >= 3.5 else None
 
+    @staticmethod
+    def _slot_border_present(frame: np.ndarray) -> bool:
+        """Require the large slot's right and bottom outlines for Empty."""
+        height, width = frame.shape[:2]
+        right = frame[round(height * 70 / 1080):round(height * 205 / 1080),
+                      round(width * 395 / 1920):round(width * 420 / 1920)]
+        bottom = frame[round(height * 215 / 1080):round(height * 245 / 1080),
+                       round(width * 245 / 1920):round(width * 395 / 1920)]
+        if right.shape[1] < 3 or bottom.shape[0] < 3:
+            return False
+        right_gray = cv2.cvtColor(right, cv2.COLOR_BGR2GRAY).astype(np.int16)
+        bottom_gray = cv2.cvtColor(bottom, cv2.COLOR_BGR2GRAY).astype(np.int16)
+        right_edges = np.abs(np.diff(right_gray, axis=1)).max(axis=1)
+        bottom_edges = np.abs(np.diff(bottom_gray, axis=0)).max(axis=0)
+        return ((right_edges > 15).mean() >= .6 and
+                (bottom_edges > 15).mean() >= .6)
+
     def read(self, frame: np.ndarray) -> str | None:
         height, width = frame.shape[:2]
         if width < 640 or height < 360:
@@ -77,7 +94,9 @@ class HudItemReader:
                 & (edge[:, :, 1] >= 50)).mean()
         center = crop[15:145, 15:150]
         value = cv2.cvtColor(center, cv2.COLOR_BGR2HSV)[:, :, 2]
-        if cyan >= .68 and edge[:, :, 2].mean() <= 115 and value.mean() < 85 and (value > 110).mean() < .22:
+        if (cyan >= .68 and edge[:, :, 2].mean() <= 115
+                and value.mean() < 85 and (value > 110).mean() < .22
+                and self._slot_border_present(frame)):
             return "empty"
         return self._match(self._feature(crop), self.templates, 15)
 

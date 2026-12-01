@@ -12,6 +12,7 @@ from PySide6.QtWidgets import QApplication
 
 from mktracker.detection.hud_items import HudItemReader
 from mktracker.detection.item_events import classify_item_usages, classify_spinning
+from mktracker.hit_scan import classify_events
 from mktracker.ui.main_window import MainWindow
 
 
@@ -132,3 +133,15 @@ def test_review_item_labels_clear_on_hidden_frame_and_show_cached_roulette(monke
     finally:
         window._capture = original_capture
         window.close()
+
+
+LOSS_TRACES = json.loads((FIXTURES / "loss_traces.json").read_text())
+
+
+@pytest.mark.parametrize("case", LOSS_TRACES,
+                         ids=lambda case: f"{case['source'][:4]}-{case['center']}")
+def test_real_shocks_and_falls_do_not_become_item_uses(case):
+    hits = classify_events(case["coin_samples"], case["black_times"])
+    assert [event["kind"] for event in hits] == case["expected_hit_kinds"]
+    assert classify_item_usages(case["item_samples"], hits,
+                                coin_samples=case["coin_samples"]) == []

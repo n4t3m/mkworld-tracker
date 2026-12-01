@@ -202,7 +202,8 @@ confirms a use. An item leaving a visible vacant slot is labeled **possible
 use**. Coin-loss hits and falls suppress nearby use cues. This uses local
 image comparison and motion changes, without a model or API. Unsupported
 icons, padding layouts and heavily obscured HUDs may show a dash. The bundled
-templates are small HUD crops from four recordings.
+templates are small HUD crops from four recordings. The retained-footage audit is in
+[item-loss validation](docs/item-loss-validation.md).
 
 **Hit events** are found during Custom Room video analysis using confirmed
 two- or three-coin drops (or a drop to zero from one coin). A nearly pure-black
