@@ -471,9 +471,17 @@ class MainWindow(QMainWindow):
         outer.addLayout(content, stretch=1)
 
         playback = QHBoxLayout()
+        self._back_three_btn = QPushButton("◀ 3s")
+        self._back_three_btn.setToolTip("Back 3 seconds")
+        self._back_three_btn.clicked.connect(lambda: self._seek_relative(-3))
+        playback.addWidget(self._back_three_btn)
         self._play_btn = QPushButton("Play")
         self._play_btn.clicked.connect(self._toggle_playback)
         playback.addWidget(self._play_btn)
+        self._forward_three_btn = QPushButton("3s ▶")
+        self._forward_three_btn.setToolTip("Forward 3 seconds")
+        self._forward_three_btn.clicked.connect(lambda: self._seek_relative(3))
+        playback.addWidget(self._forward_three_btn)
         self._seek_slider = QSlider(Qt.Orientation.Horizontal)
         self._seek_slider.sliderReleased.connect(self._seek_from_slider)
         playback.addWidget(self._seek_slider, stretch=1)
@@ -507,7 +515,9 @@ class MainWindow(QMainWindow):
             QTimer.singleShot(0, lambda: self._paint_frame(self._last_frame))
 
     def _set_playback_enabled(self, enabled: bool) -> None:
+        self._back_three_btn.setEnabled(enabled)
         self._play_btn.setEnabled(enabled)
+        self._forward_three_btn.setEnabled(enabled)
         self._seek_slider.setEnabled(enabled)
         self._analyze_btn.setEnabled(enabled and self._review_mode_combo.currentText() == "Custom Room")
         self._refresh_names_btn.setEnabled(enabled and bool(self._timeline and self._timeline.races)
@@ -578,6 +588,13 @@ class MainWindow(QMainWindow):
 
     def _seek_from_slider(self) -> None:
         self._seek_video(self._seek_slider.value() / 1000)
+
+    def _seek_relative(self, seconds: float) -> None:
+        if not self._capture.file_path:
+            return
+        last_frame = max(0., self._capture.duration - 1 / self._capture.fps)
+        target = max(0., min(self._capture.position + seconds, last_frame))
+        self._seek_video(target)
 
     def _seek_video(self, seconds: float) -> None:
         self._capture.seek(seconds)

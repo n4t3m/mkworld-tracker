@@ -63,6 +63,35 @@ def test_playback_follows_elapsed_time_after_render_stall(video, tmp_path, monke
         window.close()
 
 
+def test_three_second_buttons_seek_and_keep_playback_state(video, tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(MainWindow, "_start_video_analysis", lambda self: None)
+    app = QApplication.instance() or QApplication([])
+    window = MainWindow()
+    try:
+        assert not window._back_three_btn.isEnabled()
+        assert not window._forward_three_btn.isEnabled()
+        assert window.open_video(str(video))
+        assert window._back_three_btn.isEnabled()
+        assert window._forward_three_btn.isEnabled()
+        window._seek_video(1)
+        window._back_three_btn.click()
+        assert window._capture.position == pytest.approx(0, abs=.26)
+        window._forward_three_btn.click()
+        assert window._capture.position == pytest.approx(3, abs=.26)
+        window._forward_three_btn.click()
+        assert window._capture.position >= window._capture.duration - .26
+        assert window._last_frame is not None
+        window._seek_video(0)
+        window._toggle_playback()
+        window._forward_three_btn.click()
+        assert not window._paused
+        assert window._play_btn.text() == "Pause"
+        assert window._playback_clock is not None
+    finally:
+        window.close()
+
+
 def test_timeline_cache_tracks_source_and_survives_reload(video, tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     timeline = VideoTimeline.create(str(video), 4)

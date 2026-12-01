@@ -226,8 +226,9 @@ and its limits are documented in [coin-loss and fall validation](docs/hit-coin-f
 
 Open the **Video Review** tab, choose **Custom Room**, then **Open Video…** and select an MP4 (or another
 OpenCV-supported video). Analysis starts locally in the background. The video
-opens paused; use **Play/Pause** and the seek bar to review it while analysis
-continues. Playback currently shows video only, without audio. No Gemini key is
+opens paused; use **Play/Pause**, the 3-second back/forward buttons, and the
+seek bar to review it while analysis continues. Playback currently shows video
+only, without audio. No Gemini key is
 required, and video analysis does not send webhooks.
 
 **Live View** contains capture-device controls, live match settings, and live
@@ -237,11 +238,12 @@ capture devices never clears the video timeline. Switching away from Video Revie
 pauses recorded playback; return and press Play to continue. A video passed on
 the command line opens directly in Video Review.
 
-The timeline lists each detected course preview, finish, result screen, and hit event.
-Click an entry once to pause and jump to that moment. Course preview timestamps
+The timeline groups confirmed laps, hits, and the finish beneath each detected
+race. Click an entry once to pause and jump to that moment; fall markers open
+half a second early. Course preview timestamps
 mark the map/player-list screen, not the starting gun. Boundaries are sampled
 every half second. Player-name OCR is a draft and may be incomplete or wrong;
-the result-screen entry lets you inspect the footage directly.
+selecting a race shows its detected results beside the timeline.
 Short clips containing only a race result screen appear as **Result clip** entries
 even when the finish banner and course preview are outside the file. **Refresh
 Names** works on these clips too.
