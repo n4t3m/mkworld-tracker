@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import base64
+from collections import Counter
 from difflib import SequenceMatcher
 import json
 import logging
@@ -12,6 +13,8 @@ from pathlib import Path
 
 import cv2
 import numpy as np
+
+from mktracker.frame_geometry import screen_reader
 import pytesseract
 from dotenv import dotenv_values
 
@@ -227,6 +230,65 @@ def _restore_visible_word_gap(image: np.ndarray, prediction: str) -> str:
     return prediction[:len(first)] + " " + prediction[len(first):]
 
 
+def _compact_board_predictions(crops, predictions, predict):
+    """Retry short team names with less room for the bar's background."""
+    keys = ["".join(char.casefold() for char in name if char.isalpha())
+            for name, _ in predictions]
+    prefixes = Counter(key[:2] for key in keys if len(key) >= 4)
+    candidates = [index for index, (key, (_, confidence)) in enumerate(zip(keys, predictions))
+                  if 2 <= len(key) <= 5 and prefixes[key[:2]] >= 2
+                  and confidence < .88 and crops[index].shape[1] >= 300]
+    endings = [index for index, (key, (name, confidence)) in enumerate(zip(keys, predictions))
+               if 6 <= len(key) <= 12 and prefixes[key[:2]] >= 2
+               and confidence < .96 and crops[index].shape[1] >= 300
+               and name.strip()[-1:].isalpha()]
+    if not candidates and not endings:
+        return predictions
+
+    def narrower(index, fraction):
+        crop = trim_yellow_green_pattern(crops[index])
+        return crop[:, :round(crop.shape[1] * fraction)]
+
+    compact = [narrower(index, .55) for index in candidates]
+    compact.extend(narrower(index, fraction) for index in endings for fraction in (.8, .65))
+    rereads = predict(compact, width=320)
+    if len(rereads) != len(compact):
+        return predictions
+    retried = predictions.copy()
+    for index, (name, confidence) in zip(candidates, rereads):
+        key = "".join(char.casefold() for char in name if char.isalpha())
+        previous = keys[index]
+        if (len(key) >= max(3, len(previous)) and key[:2] == previous[:2]
+                and confidence >= .8 and confidence - predictions[index][1] >= .12):
+            retried[index] = name, confidence
+    for offset, index in enumerate(endings):
+        start = len(candidates) + 2 * offset
+        variants = rereads[start:start + 2]
+        # Both widths must agree and preserve the original lettering. An
+        # insertion inside the name also needs a clear confidence gain.
+        added = ["".join(char.casefold() for char in name if char.isalpha())
+                 for name, _ in variants]
+        previous = keys[index]
+        if added[0] == added[1] and len(added[0]) == len(previous) + 1:
+            longer = added[0]
+            confidence = min(score for _, score in variants)
+            extends_name = longer.startswith(previous) and confidence >= .88
+            original = "".join(predictions[index][0].casefold().split())
+            compact_names = ["".join(name.casefold().split()) for name, _ in variants]
+            fills_gap = (confidence >= max(.86, predictions[index][1] + .05)
+                         and all(any(compact[i].isalpha() and compact[:i] + compact[i + 1:] == original
+                                     for i in range(2, len(compact) - 1))
+                                 for compact in compact_names))
+            if extends_name or fills_gap:
+                retried[index] = max(variants, key=lambda item: item[1])
+                continue
+        for (name, confidence), key in zip(variants, added):
+            if key == previous and name.endswith("♪") and confidence >= .82:
+                retried[index] = name, confidence
+                break
+    return retried
+
+
 class NameModelReader:
     """Keep one external Paddle worker loaded across result frames."""
 
@@ -266,14 +328,15 @@ class NameModelReader:
             config_key = "NAME_OCR_COLOR_CONFIG" if self.color else "NAME_OCR_CONFIG"
             checkpoint_key = "NAME_OCR_COLOR_CHECKPOINT" if self.color else "NAME_OCR_CHECKPOINT"
             self.process = subprocess.Popen(
-                [_setting("NAME_OCR_PYTHON"), str(Path(__file__).with_name("name_ocr_worker.py")),
+                [_setting("NAME_OCR_PYTHON"), "-X", "utf8", str(Path(__file__).with_name("name_ocr_worker.py")),
                  "--config", _setting(config_key),
                  "--checkpoint", _setting(checkpoint_key),
                  "--paddleocr", _setting("NAME_OCR_PADDLEOCR")],
                 stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                stderr=subprocess.DEVNULL, text=True, bufsize=1, cwd=_ROOT,
+                stderr=subprocess.DEVNULL, text=True, encoding="utf-8", bufsize=1, cwd=_ROOT,
             )
-            self._reply()  # Wait for the checkpoint to load.
+            ready = self._reply()
+            logger.info("Name OCR worker ready (%s)", ready.get("backend", "dynamic"))
             return True
         except (OSError, RuntimeError, ValueError) as error:
             logger.warning("Name OCR model unavailable: %s", error)
@@ -312,6 +375,7 @@ class NameModelReader:
             self.disabled = True
             return []
 
+    @screen_reader
     def read(self, frame: np.ndarray, result: dict) -> dict:
         """Replace legacy names using every located row, retaining rank evidence."""
         if result.get("type") != "race" or not result.get("row_centers") or not self._start():
@@ -342,6 +406,11 @@ class NameModelReader:
                        ], width=320))
         if len(predictions) != len(rows):
             return result
+        if colored:
+            predictions = _compact_board_predictions(
+                [crop for _, crop in rows],
+                predictions, self.predict_crops,
+            )
         updated = dict(result)
         updated.pop("_model_name_predictions", None)
         names = dict(result["results"])

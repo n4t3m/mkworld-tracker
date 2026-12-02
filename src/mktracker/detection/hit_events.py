@@ -4,10 +4,13 @@ from dataclasses import dataclass
 import cv2
 import numpy as np
 
+from mktracker.frame_geometry import screen_reader
 
-HIT_SCAN_VERSION = 9
+
+HIT_SCAN_VERSION = 10
 
 
+@screen_reader
 def is_black_frame(frame: np.ndarray) -> bool:
     """Recognize a nearly pure black full frame, including codec noise."""
     if frame is None or frame.size == 0:

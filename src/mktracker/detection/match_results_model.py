@@ -7,6 +7,8 @@ import unicodedata
 import cv2
 import numpy as np
 
+from mktracker.frame_geometry import screen_reader
+
 from mktracker.match_record import FinalStandings
 
 
@@ -90,7 +92,11 @@ def reconcile_final_rows(
         candidate_index = next(iter(available))
         observed = _name_key(rows[index][2])
         expected = _name_key(candidates[candidate_index])
-        if len(observed) >= 2 and expected.startswith(observed):
+        clipped = (observed in expected
+                   and SequenceMatcher(None, observed, expected).ratio() >= .6
+                   and "".join(c for c in observed if c.isdecimal()) ==
+                       "".join(c for c in expected if c.isdecimal()))
+        if len(observed) >= 2 and (expected.startswith(observed) or clipped):
             matched[index] = candidate_index
     return [(column, row, candidates[matched[index]] if index in matched else name,
              score)
@@ -129,6 +135,7 @@ def read_final_standings(
         frame, teams=teams, player_count=player_count, reader=reader)]
 
 
+@screen_reader
 def read_final_standings_rows(
     frame: np.ndarray, *, teams: str, player_count: int, reader,
 ) -> list[tuple[int, int, str, int]]:
@@ -183,6 +190,23 @@ def read_final_standings_rows(
             for index, (name, confidence) in zip(retry_indices, retries):
                 if (len(name.strip()) >= 2 and confidence >= .7 and
                         confidence - name_predictions[index][1] >= .15):
+                    name_predictions[index] = name, confidence
+    if layout == "two_teams_small":
+        # Short names can be overwhelmed by the chevron pattern in the wide
+        # team cards. Use the score and confidence to limit retries to real
+        # rows with weak name reads.
+        compact_indices = [
+            index for index, ((_, confidence), (score, score_conf)) in
+            enumerate(zip(name_predictions, score_predictions))
+            if confidence < .74 and score.strip().isdigit() and score_conf >= .6
+        ]
+        if compact_indices:
+            compact = [name_crops[index][:, :round(name_crops[index].shape[1] * .55)]
+                       for index in compact_indices]
+            for index, (name, confidence) in zip(compact_indices, reader.predict_crops(compact)):
+                old_name, old_confidence = name_predictions[index]
+                if (len(name.strip()) >= max(2, len(old_name.strip()))
+                        and confidence >= .75 and confidence - old_confidence >= .12):
                     name_predictions[index] = name, confidence
     short_retry_indices = [index for index, ((name, confidence), (score, score_conf))
                            in enumerate(zip(name_predictions, score_predictions))

@@ -141,3 +141,46 @@ def test_scan_persists_events_and_review_seeks(tmp_path, monkeypatch):
         assert window._capture.position == pytest.approx(max(0, fall_seconds - .5), abs=.11)
     finally:
         window.close()
+def test_actual_cue_readers_preserve_results_across_capture_padding(tmp_path, monkeypatch):
+    """Exercise the real cue readers/classifiers with lossless fixture frames."""
+    from pathlib import Path
+    import cv2
+    import mktracker.hit_scan as scanning
+    from mktracker.video_timeline import VideoTimeline
+
+    monkeypatch.chdir(tmp_path)
+    fixture_dir = Path(__file__).parent / "fixtures" / "race_finish"
+    before = cv2.imread(str(fixture_dir / "bad_gameplay_lava.png"))
+    middle = cv2.imread(str(fixture_dir / "bad_go_warm.png"))
+    after = cv2.imread(str(fixture_dir / "bad_gameplay_desert2.png"))
+    source = tmp_path / "gameplay.avi"
+    source.write_bytes(b"fixture-frame source")
+
+    class Frames:
+        def __init__(self, padding): self.index, self.padding = -1, padding
+        def isOpened(self): return True
+        def get(self, prop): return 8
+        def grab(self):
+            self.index += 1
+            return self.index < 36
+        def retrieve(self):
+            frame = before if self.index < 12 else middle if self.index < 24 else after
+            return True, cv2.copyMakeBorder(frame, *self.padding, cv2.BORDER_CONSTANT)
+        def release(self): pass
+
+    def run(padding):
+        monkeypatch.setattr(scanning.cv2, "VideoCapture", lambda _: Frames(padding))
+        timeline = VideoTimeline.create(str(source), 4.5)
+        assert scanning.scan_hit_events(timeline)
+        return timeline
+
+    expected = run((0, 0, 0, 0))
+    assert expected.hit_events == [
+        dict(seconds=1.5, before=6, after=3, kind="item_hit"),
+        dict(seconds=3.0, before=3, after=0, kind="item_hit"),
+    ]
+    assert expected.item_held_intervals
+    for padding in [(0, 0, 160, 40), (90, 10, 0, 0), (37, 83, 71, 23)]:
+        actual = run(padding)
+        for field in ("hit_events", "lap_markers", "item_spin_intervals", "item_held_intervals", "item_events"):
+            assert getattr(actual, field) == getattr(expected, field)

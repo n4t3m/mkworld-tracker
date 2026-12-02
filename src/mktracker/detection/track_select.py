@@ -5,6 +5,8 @@ import time
 
 import cv2
 import numpy as np
+
+from mktracker.frame_geometry import screen_reader
 import pytesseract
 
 from mktracker.detection.course_model import read_course_banner_model
@@ -88,6 +90,7 @@ class TrackSelectDetector:
         self._name_reader = name_reader
 
     @staticmethod
+    @screen_reader
     def has_player_panel(frame: np.ndarray) -> bool:
         """Return True iff the left side has the periodic pill-row pattern.
 
@@ -147,6 +150,7 @@ class TrackSelectDetector:
         long_edges = int((row_frac > _PANEL_LONG_EDGE_ROW_FRAC).sum())
         return long_edges >= _PANEL_MIN_LONG_EDGES
 
+    @screen_reader
     def read_track_name(self, frame: np.ndarray) -> tuple[str, float] | None:
         """OCR the track-name banner anywhere in the right region.
 
@@ -196,6 +200,7 @@ class TrackSelectDetector:
             return None
         return best_name, best_ratio
 
+    @screen_reader
     def detect(self, frame: np.ndarray) -> dict | None:
         """Full pipeline: cooldown gate, panel pre-check, OCR, fuzzy match.
 

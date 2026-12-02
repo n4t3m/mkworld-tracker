@@ -4,6 +4,8 @@ from pathlib import Path
 import cv2
 import numpy as np
 
+from mktracker.frame_geometry import screen_reader
+
 from mktracker.detection.hud_coins import coin_regions
 
 
@@ -44,29 +46,33 @@ class HudLapReader:
                  and 10 <= stats[index, cv2.CC_STAT_TOP] <= 35
                  and 12 <= stats[index, cv2.CC_STAT_WIDTH] <= 36
                  and 25 <= stats[index, cv2.CC_STAT_HEIGHT] <= 45
-                 and stats[index, cv2.CC_STAT_AREA] >= 135]
-        if len(parts) != 3:
-            return None
-        first, slash, last = sorted(parts, key=lambda index: stats[index, cv2.CC_STAT_LEFT])
-        a, b, c = stats[first], stats[slash], stats[last]
-        if not (a[3] >= 34 and 25 <= b[3] <= 33 and 25 <= c[3] <= 33
-                and b[2] <= 20 and b[4] <= 250
-                and 0 <= b[0] - a[0] - a[2] <= 18
-                and 0 <= c[0] - b[0] - b[2] <= 12
-                and abs((a[1] + a[3]) - (c[1] + c[3])) <= 4):
-            return None
-        slash_pixels = labels[b[1]:b[1]+b[3], b[0]:b[0]+b[2]] == slash
-        upper = np.flatnonzero(slash_pixels[:b[3] // 3].any(axis=0))
-        lower = np.flatnonzero(slash_pixels[-b[3] // 3:].any(axis=0))
-        if not len(upper) or not len(lower) or upper.mean() - lower.mean() < b[2] * .35:
-            return None
-        current = self._read_digit(_digit(white, labels, first, stats))
-        # The smaller denominator loses more shape detail after resizing.
-        total = self._read_digit(_digit(white, labels, last, stats), margin=.04)
-        if current is None or total is None or not (1 <= current <= total <= 9):
-            return None
-        return current, total
+                 # Downsampled slashes can lose a few boundary pixels. The
+                 # diagonal, spacing and digit checks below remain required.
+                 and stats[index, cv2.CC_STAT_AREA] >= 120]
+        parts.sort(key=lambda index: stats[index, cv2.CC_STAT_LEFT])
+        readings = []
+        for first, slash, last in zip(parts, parts[1:], parts[2:]):
+            a, b, c = stats[first], stats[slash], stats[last]
+            if not (a[3] >= 34 and 25 <= b[3] <= 33 and 25 <= c[3] <= 33
+                    and b[2] <= 20 and b[4] <= 250
+                    and 0 <= b[0] - a[0] - a[2] <= 18
+                    and 0 <= c[0] - b[0] - b[2] <= 12
+                    and abs((a[1] + a[3]) - (c[1] + c[3])) <= 4):
+                continue
+            slash_pixels = labels[b[1]:b[1]+b[3], b[0]:b[0]+b[2]] == slash
+            upper = np.flatnonzero(slash_pixels[:b[3] // 3].any(axis=0))
+            lower = np.flatnonzero(slash_pixels[-b[3] // 3:].any(axis=0))
+            if not len(upper) or not len(lower) or upper.mean() - lower.mean() < b[2] * .35:
+                continue
+            current = self._read_digit(_digit(white, labels, first, stats))
+            # The smaller denominator loses more shape detail after resizing.
+            total = self._read_digit(_digit(white, labels, last, stats), margin=.04)
+            if current is None or total is None or not (1 <= current <= total <= 9):
+                continue
+            readings.append((current, total))
+        return readings[0] if len(readings) == 1 else None
 
+    @screen_reader
     def read(self, frame: np.ndarray) -> tuple[int, int] | None:
         reads = [value for region in coin_regions(frame, output_width=350)
                  if (value := self._read_region(region)) is not None]

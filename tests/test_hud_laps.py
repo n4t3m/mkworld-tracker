@@ -37,6 +37,16 @@ def test_held_out_four_five_six_section_crops(case):
     assert reader.read(cv2.resize(frame, (960, 540))) == (case["current"], case["total"])
 
 
+@pytest.mark.parametrize("case", VOD_CASES, ids=lambda case: case["image"])
+@pytest.mark.parametrize("padding", [(0, 0, 160, 40), (90, 10, 0, 0), (37, 83, 71, 23)])
+def test_recorded_lap_fraction_with_asymmetric_padding(case, padding):
+    crop = cv2.imread(str(FIXTURES / "hud_laps" / case["image"]))
+    frame = np.zeros((1080, 1920, 3), np.uint8)
+    frame[940:, :480] = crop
+    assert HudLapReader().read(cv2.copyMakeBorder(frame, *padding, cv2.BORDER_CONSTANT)) == (
+        case["current"], case["total"])
+
+
 @pytest.mark.parametrize("names,expected", [
     ("oct-75 oct-85 oct-91 oct-97 oct-109 oct-310 oct-320 oct-510 oct-530 oct-550 sep-90 sep-105 sep-120 sep-345 sep-360 sep-375", (1, 3)),
     ("oct-139 oct-148 oct-330 oct-350 oct-555.3 oct-555.6 oct-560 oct-570 sep-135 sep-150 sep-165 sep-180", (2, 3)),

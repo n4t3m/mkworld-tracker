@@ -7,6 +7,8 @@ import re
 
 import cv2
 import numpy as np
+
+from mktracker.frame_geometry import screen_reader
 import pytesseract
 
 logger = logging.getLogger(__name__)
@@ -57,6 +59,31 @@ def _fuzzy(text: str, options: tuple[str, ...]) -> str | None:
     return matches[0] if matches else None
 
 
+def _normalize_settings_card(frame: np.ndarray) -> np.ndarray | None:
+    """Align the visible white card before using card-relative OCR regions.
+
+    Capture padding and recording offsets move the card within the frame.
+    Its connected white rim and body give us an anchor independent of text.
+    The rules banner is still required after alignment to reject other cards.
+    """
+    h, w = frame.shape[:2]
+    hsv = cv2.cvtColor(frame, cv2.COLOR_BGR2HSV)
+    white = ((hsv[:, :, 1] < 65) & (hsv[:, :, 2] > 185)).astype(np.uint8) * 255
+    contours, _ = cv2.findContours(white, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    for contour in sorted(contours, key=cv2.contourArea, reverse=True):
+        x, y, width, height = cv2.boundingRect(contour)
+        if not (width > .45 * w and height > .45 * h
+                and 1.2 < width / height < 2.0
+                and cv2.contourArea(contour) > .8 * width * height):
+            continue
+        # Reference card bounds, not reference recording bounds. Scaling the
+        # whole image also preserves the banner immediately below the card.
+        sx, sy = 1292 / width, 848 / height
+        matrix = np.float32([[sx, 0, 317 - x * sx], [0, sy, 120 - y * sy]])
+        return cv2.warpAffine(frame, matrix, (1920, 1080))
+    return None
+
+
 class MatchSettingsDetector:
     """Detects the 'rules decided' screen and extracts match settings."""
 
@@ -97,7 +124,7 @@ class MatchSettingsDetector:
             rows = ((.35, .42), (.425, .5), (.5, .575),
                     (.575, .65), (.65, .725), (.725, .8))
             crops = [frame[round(h * top):round(h * bottom),
-                           round(w * .52):round(w * .76)] for top, bottom in rows]
+                           round(w * .50):round(w * .76)] for top, bottom in rows]
             reads = self._name_reader.predict_crops(crops)
             if len(reads) != 6 or any(confidence < .65 for _, confidence in reads):
                 return None
@@ -168,8 +195,12 @@ class MatchSettingsDetector:
             intermission=intermission,
         )
 
+    @screen_reader
     def detect(self, frame: np.ndarray) -> MatchSettings | None:
-        """Full pipeline: brightness check → banner OCR → settings OCR."""
+        """Locate the card → brightness check → banner OCR → settings OCR."""
+        frame = _normalize_settings_card(frame)
+        if frame is None:
+            return None
         if not self.is_active(frame):
             return None
         if not self._check_banner(frame):

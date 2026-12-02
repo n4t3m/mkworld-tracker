@@ -8,7 +8,10 @@ from pathlib import Path
 import cv2
 import numpy as np
 
+from mktracker.frame_geometry import screen_reader
 
+
+@screen_reader
 def position_masks(frame: np.ndarray, *, faded: bool = False) -> list[np.ndarray]:
     """Find numeral/suffix silhouettes within a broad lower-right search area."""
     if frame is None or frame.size == 0:
@@ -17,7 +20,8 @@ def position_masks(frame: np.ndarray, *, faded: bool = False) -> list[np.ndarray
     # Search for aligned numeral/suffix shapes instead of requiring the
     # baseline or right edge to match one recording's black borders.
     roi = frame[int(h * .65):h, int(w * .65):w]
-    roi = cv2.resize(roi, (672, 378), interpolation=cv2.INTER_AREA)
+    roi = cv2.resize(roi, (round(roi.shape[1] * 378 / roi.shape[0]), 378),
+                     interpolation=cv2.INTER_AREA)
     hsv = cv2.cvtColor(roi, cv2.COLOR_BGR2HSV)
     hue, sat, val = cv2.split(hsv)
     blue = (hue >= 80) & (hue <= 115)
@@ -46,14 +50,14 @@ def position_masks(frame: np.ndarray, *, faded: bool = False) -> list[np.ndarray
                   if 90 <= stats[i, 3] <= 220 and 18 <= stats[i, 2] <= 260
                   and stats[i, 4] >= 500 and stats[i, 1] > 0
                   and stats[i, 1] + stats[i, 3] < 377
-                  and stats[i, 0] > 0 and stats[i, 0] + stats[i, 2] < 671]
+                  and stats[i, 0] > 0 and stats[i, 0] + stats[i, 2] < roi.shape[1] - 1]
         if not digits:
             continue
         right = max(stats[i, 0] + stats[i, 2] for i in digits)
         bottom = max(stats[i, 1] + stats[i, 3] for i in digits)
         suffix = [i for i in range(1, n) if i not in digits
                   and 23 <= stats[i, 3] <= 85 and stats[i, 4] >= 400
-                  and stats[i, 2] <= 100 and stats[i, 0] + stats[i, 2] < 671
+                  and stats[i, 2] <= 100 and stats[i, 0] + stats[i, 2] < roi.shape[1] - 1
                   and abs(stats[i, 1] + stats[i, 3] - bottom) <= 15
                   and right - 70 <= stats[i, 0] <= right + 55
                   and bottom - 90 <= stats[i, 1] <= bottom + 10]
@@ -101,6 +105,7 @@ class HudPositionReader:
                                         cv2.resize(edge, None, fx=.5, fy=.5,
                                                    interpolation=cv2.INTER_AREA)))
 
+    @screen_reader
     def read(self, frame: np.ndarray) -> int | None:
         rank = self._match(position_masks(frame), minimum=.76, margin=.065)
         if rank is not None:
@@ -123,16 +128,25 @@ class HudPositionReader:
         if frame is None or frame.size == 0 or not self.edge_templates:
             return None
         h, w = frame.shape[:2]
-        roi = cv2.resize(frame[int(h * .65):, int(w * .65):], (672, 378),
+        roi = frame[int(h * .65):, int(w * .65):]
+        roi = cv2.resize(roi, (round(roi.shape[1] * 378 / roi.shape[0]), 378),
                          interpolation=cv2.INTER_AREA)
         edges = cv2.Canny(cv2.cvtColor(roi, cv2.COLOR_BGR2GRAY), 80, 160)
         edges = cv2.resize(edges, None, fx=.5, fy=.5,
                            interpolation=cv2.INTER_AREA)
         scores = {}
         for rank, template in self.edge_templates:
-            score = cv2.minMaxLoc(cv2.matchTemplate(edges, template,
+            # The outline supplies evidence even when added top/bottom bars
+            # change the HUD's scale relative to the capture container.
+            for scale in np.arange(.85, 1.151, .025):
+                candidate = cv2.resize(template, None, fx=scale, fy=scale,
+                                       interpolation=cv2.INTER_AREA)
+                if (candidate.shape[0] > edges.shape[0]
+                        or candidate.shape[1] > edges.shape[1]):
+                    continue
+                score = cv2.minMaxLoc(cv2.matchTemplate(edges, candidate,
                                                       cv2.TM_CCOEFF_NORMED))[1]
-            scores[rank] = max(score, scores.get(rank, 0))
+                scores[rank] = max(score, scores.get(rank, 0))
         ranked = sorted(scores, key=scores.get, reverse=True)
         if (not ranked or scores[ranked[0]] < .60 or
                 len(ranked) > 1 and scores[ranked[0]] - scores[ranked[1]] < .12):

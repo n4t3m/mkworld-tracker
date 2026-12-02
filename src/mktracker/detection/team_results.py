@@ -5,6 +5,7 @@ import re
 
 import cv2
 import numpy as np
+from mktracker.frame_geometry import screen_reader
 import pytesseract
 from mktracker.detection.font_symbols import correct_symbol_words
 from mktracker.detection.result_grid import rank_origin
@@ -169,6 +170,7 @@ def _deslant(image: np.ndarray) -> np.ndarray:
     return cv2.warpAffine(image, matrix, (w, h), borderValue=255)
 
 
+@screen_reader
 def read_team_results(frame: np.ndarray) -> dict | None:
     bands = _bands(frame)
     if len(bands) < 3:
@@ -313,7 +315,10 @@ def read_team_grid_for_model(frame: np.ndarray, bands: list[tuple[int, int]] | N
     result = {"type": "race", "results": [], "row_centers": centers,
             # Include the left edge of the clan tag. At .689 the italic L/V
             # starts outside the crop on native 1080p colored result rows.
-            "name_crop_x": (.68 + shift, .89 + shift)}
+            "name_crop_x": (.68 + shift, .89 + shift),
+            # The top page of a 24-player board can look identical to a
+            # 12-player board. Capture offsets cannot establish room size.
+            "grid_capacity": 24 if max(centers) > 12 else None}
     if model_names is not None:
         result["_model_name_predictions"] = precomputed
     if team_colors:

@@ -8,6 +8,8 @@ from typing import Callable
 
 import cv2
 import numpy as np
+
+from mktracker.frame_geometry import game_frame, screen_reader
 import pytesseract
 
 from mktracker.detection.race_finish import RaceFinishDetector
@@ -27,9 +29,11 @@ from mktracker.video_timeline import VideoRace, VideoTimeline
 
 def _at_analysis_size(frame: np.ndarray) -> np.ndarray:
     """Return a 1080p frame without copying sources already at that size."""
+    frame = game_frame(frame)
     return frame if frame.shape[:2] == (1080, 1920) else cv2.resize(frame, (1920, 1080))
 
 
+@screen_reader
 def read_course(frame: np.ndarray, reader: NameModelReader | None = None) -> str | None:
     """Read the course banner on the map; reject multiple voting choices."""
     if reader is not None and not reader.disabled:
@@ -75,6 +79,7 @@ def read_course(frame: np.ndarray, reader: NameModelReader | None = None) -> str
     return None
 
 
+@screen_reader
 def has_result_table(frame: np.ndarray) -> bool:
     """Recognize colored tables and dark translucent result tables."""
     h, w = frame.shape[:2]
@@ -110,6 +115,7 @@ def has_result_table(frame: np.ndarray) -> bool:
     return False
 
 
+@screen_reader
 def has_race_point_differentials(frame: np.ndarray) -> bool:
     """Distinguish a result clip's yellow +points from white total standings.
 
@@ -149,9 +155,14 @@ def _fill_colored_scroll_gaps(
     detector: RaceResultDetector,
     reader: NameModelReader,
 ) -> bool:
-    """Read a cached quarter frame only for an interior 24p rank gap."""
+    """Read a cached sample only when a colored board has interior gaps."""
     ranks = {rank for rank, _ in votes.placements()}
-    if not ranks or max(ranks) <= 12 or len(ranks) < 12:
+    if not ranks:
+        return False
+    if max(ranks) <= 12:
+        if len(ranks) < 10 or not {1, 12}.issubset(ranks):
+            return False
+    elif len(ranks) < 12:
         return False
     missing = sorted(set(range(min(ranks), max(ranks) + 1)) - ranks)
     if not missing or len(missing) > 2:
@@ -171,8 +182,9 @@ def _fill_colored_scroll_gaps(
             if rank not in {candidate for candidate, _ in read.get("results", [])}:
                 continue
             votes.add(read, frame_id=hash(frame.tobytes()))
-            added = True
-            break
+            if rank in {candidate for candidate, _ in votes.placements()}:
+                added = True
+                break
     return added
 
 
@@ -213,9 +225,10 @@ def _fill_dark_scroll_gaps(
 
 
 def _colored_room_size(result: dict) -> int:
-    """Distinguish the shifted 24p colored grid from the 12p team table."""
-    if (max(result.get("row_centers", {}), default=0) > 12 or
-            result.get("name_crop_x", (.68,))[0] < .67):
+    """Minimum room size supported by read ranks, never by crop location."""
+    if result.get("grid_capacity") in (12, 24):
+        return result["grid_capacity"]
+    if max(result.get("row_centers", {}), default=0) > 12:
         return 24
     return 12
 
@@ -247,7 +260,7 @@ def analyze_video(
     results_done = False
     overall_streak = 0
     preview_roster = PreviewRoster(color_model)
-    quarter_result_frames: deque[tuple[int, np.ndarray]] = deque(maxlen=8)
+    quarter_result_frames: deque[tuple[int, np.ndarray]] = deque(maxlen=18)
     examined_quarter_frames: set[int] = set()
     last_preview_check = -100.0
     frame_index = -1
@@ -273,7 +286,8 @@ def analyze_video(
             # displayed video frame repeats the same expensive OCR work.
             step = sample_step
             quarter_step = max(1, round(fps / 4)) if in_results else sample_step
-            if frame_index % step and frame_index % quarter_step:
+            recovery_step = max(1, round(fps / 6)) if in_results else sample_step
+            if frame_index % step and frame_index % quarter_step and frame_index % recovery_step:
                 continue
             ok, frame = cap.retrieve()
             if not ok:
@@ -402,10 +416,11 @@ def analyze_video(
                         if len(current.placements) > previous_placements:
                             timeline.save()
                             progress(timeline)
-                        expected = _colored_room_size(result) if colored_result else 24
-                        needed_frames = 3 if colored_result and expected == 12 else 2
-                        if (len(current.placements) == expected
-                                and all(item.get("frames", 0) >= needed_frames
+                        # Twelve visible rows may be just the top page of a
+                        # larger room. Keep sampling until the overall screen
+                        # or a supported complete 24-player board is observed.
+                        if (len(current.placements) == 24
+                                and all(item.get("frames", 0) >= 2
                                         for item in current.placement_evidence.values())):
                             results_done = True
                     elif result and result.get("type") == "overall" and current is not None and current.placements:
@@ -512,7 +527,7 @@ def refresh_names(timeline: VideoTimeline, *, progress=lambda timeline: None, ca
             votes = PlacementConsensus(race.preview_players)
             highlighted_votes: Counter[int] = Counter()
             seen_race = False
-            saw_colored_24p = False
+            colored_room_size = None
             overall_streak = 0
             race.results = None
             race.highlighted_rank = None
@@ -553,31 +568,27 @@ def refresh_names(timeline: VideoTimeline, *, progress=lambda timeline: None, ca
                         race.results = t
                     seen_race = True
                     overall_streak = 0
-                    if colored_result and _colored_room_size(result) == 24:
-                        saw_colored_24p = True
+                    if colored_result:
+                        colored_room_size = _colored_room_size(result)
                     votes.add(result, frame_id=hash(frame.tobytes()))
                     if result.get("highlighted_rank_source") in ("grid", "ocr_confident"):
                         highlighted_votes[result["highlighted_rank"]] += 1
-                    if (colored_result and _colored_room_size(result) == 12
-                            and len(votes.placements()) == 12
-                            and all(item.get("frames", 0) >= 3
-                                    for item in votes.evidence().values())):
-                        break
                 elif seen_race and result["type"] == "overall":
                     overall_streak += 1
                     if overall_streak >= 3:
                         break
             if cancelled():
                 break
-            if (saw_colored_24p and color_model is not None and
+            if (colored_room_size in (12, 24) and color_model is not None and
                     not color_model.disabled and race.results is not None):
                 # The ordinary model pass samples every 0.5s. Only when that
-                # leaves an interior rank gap, inspect interleaved quarter
+                # leaves an interior rank gap, inspect interleaved result
                 # frames around the result scroll; stop after the gap closes.
-                start = race.results + .25
+                offset, interval = (.25, .5) if colored_room_size == 24 else (1 / 6, 1 / 6)
+                start = race.results + offset
                 end = min(race.results + 5, window_end)
                 for _, extra in _sample_window(cap, start, end, cancelled=cancelled,
-                                               interval=.5):
+                                               interval=interval):
                     ranks = {rank for rank, _ in votes.placements()}
                     if (cancelled() or not ranks or
                             not (set(range(min(ranks), max(ranks) + 1)) - ranks)):

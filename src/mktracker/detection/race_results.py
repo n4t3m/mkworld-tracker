@@ -27,6 +27,8 @@ import re
 
 import cv2
 import numpy as np
+
+from mktracker.frame_geometry import screen_reader
 import pytesseract
 
 logger = logging.getLogger(__name__)
@@ -59,6 +61,7 @@ _PLUS_GRID_MIN_RATIO = 0.6
 class RaceResultDetector:
     """Detects race-result rows and reads placement / name data."""
 
+    @screen_reader
     def detect(
         self,
         frame: np.ndarray,
@@ -360,6 +363,7 @@ class RaceResultDetector:
         uniform_rows = int(np.sum(row_std < 20))
         return uniform_rows >= int(h * 0.08)
 
+    @screen_reader
     def has_race_results(self, frame: np.ndarray) -> bool:
         """Return ``True`` if the frame shows race results with ``+`` signs.
 
@@ -388,9 +392,14 @@ class RaceResultDetector:
         # The 12-player colored board puts its +points outside the older
         # generic strip. Its solid team bars and compact yellow +point
         # lettering supply an independent, non-OCR result signal.
+        return self.has_colored_race_results(frame)
+
+    @screen_reader
+    def has_colored_race_results(self, frame: np.ndarray, *, min_rows: int = 3) -> bool:
+        """Require actual team bars before trusting the colored +points signal."""
         from mktracker.detection.team_results import _bands, _layout_shift, _plus_rows
         bands = _bands(frame)
-        return (len(bands) >= 3 and
+        return (len(bands) >= min_rows and
                 _plus_rows(frame, bands, _layout_shift(frame, bands)) >= 2)
 
     # ------------------------------------------------------------------

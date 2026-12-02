@@ -5,6 +5,8 @@ import re
 
 import numpy as np
 
+from mktracker.frame_geometry import screen_reader
+
 from mktracker.detection.hud_position import HudPositionReader
 from mktracker.detection.race_rank import _find_rank_region
 
@@ -12,6 +14,7 @@ from mktracker.detection.race_rank import _find_rank_region
 _RANK_TEXT = re.compile(r"^([1-9]|1[0-9]|2[0-4])(?:[a-z]{0,3})?$", re.I)
 
 
+@screen_reader
 def read_finish_rank(frame: np.ndarray, reader, verifier: HudPositionReader) -> int | None:
     """Accept the model when it agrees with a visible rank-shaped HUD.
 

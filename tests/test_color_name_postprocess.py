@@ -1,8 +1,6 @@
 """Real-screen checks for model reads on colored team rows."""
 import json
 from pathlib import Path
-from io import StringIO
-from types import SimpleNamespace
 
 import cv2
 import numpy as np
@@ -15,11 +13,30 @@ from mktracker.detection.color_name_postprocess import (
 from mktracker.detection.font_decoder import FontDecoder, GlyphRead
 from mktracker.detection.font_symbols import configured_font_path
 from mktracker.detection.name_model import (
-    NameModelReader, _recover_short_tagged_tail, _restore_visible_word_gap,
+    NameModelReader, _compact_board_predictions, _recover_short_tagged_tail, _restore_visible_word_gap,
 )
 
 
 FIXTURES = Path(__file__).parent / "fixtures"
+
+
+@pytest.mark.parametrize(("alternate", "expected"), [
+    (("TC Tanjiro", .88), ("TC Tanjiro", .88)),
+    (("TC Tanjiro", .85), ("TC Tanjro", .77)),
+    (("TC Tanjiro2", .96), ("TC Tanjro", .77)),
+    (("TC Panjiro", .96), ("TC Tanjro", .77)),
+    (("TC Tanjro", .92), ("TC Tanjro", .77)),
+])
+def test_compact_row_recovers_missing_letter_with_two_agreeing_reads(alternate, expected):
+    crops = [np.zeros((60, 400, 3), dtype=np.uint8) for _ in range(2)]
+    predictions = [("TC Tanjro", .77), ("TC Typhoeus", .97)]
+
+    def predict(variants, *, width):
+        assert width == 320
+        assert [crop.shape[1] for crop in variants] == [320, 260]
+        return [("TC Tanjiro", .87), alternate]
+
+    assert _compact_board_predictions(crops, predictions, predict) == [expected, predictions[1]]
 
 
 def _october_crop(rank: int) -> np.ndarray:
@@ -173,11 +190,11 @@ def test_name_model_reader_applies_colored_board_correction(monkeypatch):
     frame = cv2.imread(str(FIXTURES / "team_results" / "october-race.jpg"))
     reader = NameModelReader(color=True)
     reader.decoder = None
-    reader.process = SimpleNamespace(stdin=StringIO())
     monkeypatch.setattr(reader, "_start", lambda: True)
-    monkeypatch.setattr(reader, "_reply", lambda: {"results": [
-        ["VyAxis", .9], ["VyTCRapha", .9], ["VyBarrett", .9], ["VyAzusa", .9],
-    ]})
+    monkeypatch.setattr(reader, "predict_crops", lambda crops, **_kwargs: (
+        [("VyAxis", .9), ("VyTCRapha", .9), ("VyBarrett", .9), ("VyAzusa", .9)]
+        if crops[0].shape[1] > 350 else [("", 0.)] * len(crops)
+    ))
     result = {"type": "race", "results": [], "row_centers":
               {5: 385, 10: 770, 11: 847, 12: 924}, "name_crop_x": (.68, .89)}
     read = reader.read(frame, result)
@@ -496,7 +513,7 @@ def test_local_color_checkpoint_reads_independent_yellow_green_tags():
     # Direct crop diagnostic on a held-out four-team overall page. The app's
     # model path currently reads per-race pages, not this overall page.
     directory = FIXTURES / "video_analysis"
-    fixture = json.loads((directory / "rayzopp-4team-color-tags.json").read_text())
+    fixture = json.loads((directory / "rayzopp-4team-color-tags.json").read_text(encoding="utf-8"))
     frame = cv2.imread(str(directory / fixture["image"]))
     reader = NameModelReader(color=True)
     try:

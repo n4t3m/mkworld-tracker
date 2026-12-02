@@ -6,6 +6,8 @@ import re
 
 import cv2
 import numpy as np
+
+from mktracker.frame_geometry import screen_reader
 import pytesseract
 
 logger = logging.getLogger(__name__)
@@ -40,6 +42,7 @@ class PlayerReader:
     def __init__(self, name_reader=None) -> None:
         self._name_reader = name_reader
 
+    @screen_reader
     def read_players(
         self, frame: np.ndarray, *, teams: bool = False
     ) -> list[PlayerInfo]:

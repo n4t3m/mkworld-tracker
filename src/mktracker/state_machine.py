@@ -14,6 +14,8 @@ from pathlib import Path
 import cv2
 import numpy as np
 
+from mktracker.frame_geometry import screen_reader
+
 from mktracker.detection.match_results import MatchResultDetector
 from mktracker.detection.match_results_model import reconcile_final_rows
 from mktracker.detection.match_settings import MatchSettings, MatchSettingsDetector
@@ -477,6 +479,7 @@ class GameStateMachine:
 
     # -- main update -------------------------------------------------------
 
+    @screen_reader
     def update(self, frame: np.ndarray) -> None:
         if self._state is GameState.WAITING_FOR_MATCH:
             self._handle_waiting(frame)

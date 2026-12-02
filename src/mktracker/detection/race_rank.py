@@ -28,6 +28,8 @@ from pathlib import Path
 import cv2
 import numpy as np
 
+from mktracker.frame_geometry import screen_reader
+
 logger = logging.getLogger(__name__)
 
 _DEBUG_RANK_DIR = Path("debug_rank")
@@ -77,6 +79,7 @@ _CLUSTER_DIST = 80
 class RaceRankDetector:
     """Detects whether a race-placement rank is visible and crops it."""
 
+    @screen_reader
     def detect(self, frame: np.ndarray) -> np.ndarray | None:
         """Return a colour crop of the rank indicator, or ``None``.
 

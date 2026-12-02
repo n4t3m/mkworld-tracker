@@ -28,6 +28,32 @@ def test_held_out_item_hud(case):
     assert HudItemReader().read(frame) == case["item"]
 
 
+@pytest.mark.parametrize("case", LABELS, ids=lambda case: case["file"])
+@pytest.mark.parametrize("padding", [(0, 0, 160, 40), (90, 10, 0, 0), (37, 83, 71, 23)])
+def test_item_hud_with_capture_padding(case, padding):
+    crop = cv2.imread(str(FIXTURES / case["file"]))
+    frame = np.zeros((1080, 1920, 3), np.uint8)
+    frame[:crop.shape[0], :crop.shape[1]] = crop
+    frame = cv2.copyMakeBorder(frame, *padding, cv2.BORDER_CONSTANT)
+    # A fresh reader also covers direct seeks without a previous HUD anchor.
+    assert HudItemReader().read(frame) == case["item"]
+
+
+def test_direct_seeks_between_same_size_sources_revalidate_item_layout():
+    reader = HudItemReader()
+
+    def frame_for(name, x, y):
+        crop = cv2.imread(str(FIXTURES / name))
+        frame = np.zeros((1080, 1920, 3), np.uint8)
+        frame[y:y + crop.shape[0], x:x + crop.shape[1]] = crop
+        return frame
+
+    assert reader.read_pair(frame_for("7k6Q_125.png", 160, 20))[0] == "mushroom"
+    assert reader.read_pair(frame_for("Lqli_1872.png", 40, 80))[0] == "coin"
+    assert reader.read_pair(np.zeros((1080, 1920, 3), np.uint8)) == (None, None)
+    assert reader.read_pair(frame_for("7k6Q_125.png", 80, 50))[0] == "mushroom"
+
+
 def test_all_decoded_item_icons_are_readable_in_both_slots():
     icons = Path(__file__).parents[1] / "src/mktracker/detection/item_icons"
     food = Path(__file__).parents[1] / "src/mktracker/detection/item_food_icons"

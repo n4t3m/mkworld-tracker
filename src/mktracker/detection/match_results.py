@@ -44,6 +44,8 @@ import re
 
 import cv2
 import numpy as np
+
+from mktracker.frame_geometry import screen_reader
 import pytesseract
 
 logger = logging.getLogger(__name__)
@@ -211,6 +213,7 @@ class MatchResultDetector:
         self.dark_model = dark_model
         self.color_model = color_model
 
+    @screen_reader
     def detect(
         self,
         frame: np.ndarray,

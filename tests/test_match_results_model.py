@@ -19,6 +19,18 @@ from mktracker.team_scoring import local_final_standings
 _FIXTURES = Path(__file__).parent / "fixtures" / "match_results"
 
 
+def test_final_name_recovers_clipped_fragment_after_other_players_match():
+    roster = ["TC Z.Z", "Vy Blaze", "TC ivangc"]
+    rows = [(0, 0, "C Z", 86), (0, 1, "Vy Blaze", 95), (1, 0, "TC ivangc", 88)]
+    result = reconcile_final_rows(rows, roster)
+    assert result == [(0, 0, "TC Z.Z", 86), rows[1], rows[2]]
+
+
+def test_final_name_does_not_fill_clipped_numeric_identity():
+    rows = [(0, 0, "ayer1", 86), (0, 1, "Other", 95)]
+    assert reconcile_final_rows(rows, ["Player12", "Other"]) == rows
+
+
 @pytest.fixture(scope="module")
 def detector():
     if not (NameModelReader.available() and NameModelReader.color_available()):

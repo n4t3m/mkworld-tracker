@@ -5,6 +5,8 @@ import sys
 import cv2
 import numpy as np
 
+from mktracker.frame_geometry import game_frame
+
 
 def _select_capture_backend() -> int:
     if sys.platform.startswith("win"):
@@ -95,7 +97,7 @@ class VideoCapture:
         ret, frame = self._cap.read()
         if not ret:
             return None
-        return frame
+        return game_frame(frame)
 
     @property
     def next_frame_index(self) -> int:

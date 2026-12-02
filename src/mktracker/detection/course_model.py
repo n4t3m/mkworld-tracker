@@ -6,12 +6,15 @@ from typing import TYPE_CHECKING
 import cv2
 import numpy as np
 
+from mktracker.frame_geometry import screen_reader
+
 from mktracker.detection.tracks import match_track_name
 
 if TYPE_CHECKING:
     from mktracker.detection.name_model import NameModelReader
 
 
+@screen_reader
 def course_banner_crops(frame: np.ndarray) -> list[np.ndarray]:
     """Find white course lettering on its dark map label.
 
@@ -68,6 +71,7 @@ def read_course_banner_model(frame: np.ndarray, reader: NameModelReader) -> tupl
     return name, score
 
 
+@screen_reader
 def race_start_card_crop(frame: np.ndarray) -> np.ndarray | None:
     """Locate the white course card shown briefly during the race countdown."""
     h, w = frame.shape[:2]

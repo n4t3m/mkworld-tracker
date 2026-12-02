@@ -12,6 +12,7 @@ from mktracker.detection.hud_items import HudItemReader
 from mktracker.detection.hud_laps import HudLapReader
 from mktracker.detection.item_events import classify_item_held, classify_spinning
 from mktracker.video_timeline import VideoRace, VideoTimeline
+from mktracker.frame_geometry import game_frame
 
 
 def classify_lap_markers(samples: list[tuple[float, tuple[int, int] | None]],
@@ -132,6 +133,7 @@ def scan_hit_events(timeline: VideoTimeline, *, cancelled=lambda: False,
             ok, frame = cap.retrieve()
             if not ok:
                 raise RuntimeError(f"Cannot decode video at {index / fps:.1f}s")
+            frame = game_frame(frame)
             seconds = index / fps
             black = is_black_frame(frame)
             if black and not was_black:
@@ -142,23 +144,23 @@ def scan_hit_events(timeline: VideoTimeline, *, cancelled=lambda: False,
             if index % lap_step == 0:
                 lap_samples.append((seconds, None if black else lap_reader.read(frame)))
             if index % item_step == 0:
-                item_samples.append((seconds,
-                                     None if black else item_reader.read(frame),
-                                     None if black else item_reader.read_secondary(frame)))
+                item, reserve = (None, None) if black else item_reader.read_pair(frame)
+                item_samples.append((seconds, item, reserve))
             if index % black_step == 0:
-                if black:
+                slot_frame = None if black else item_reader.aligned_frame(frame)
+                if slot_frame is None:
                     previous_slots = None
                 else:
-                    height, width = frame.shape[:2]
+                    height, width = slot_frame.shape[:2]
                     slots = []
                     edges = []
                     for x0, x1, y0, y1 in ((250, 385, 75, 205), (110, 195, 60, 145)):
-                        region = frame[round(y0 * height / 1080):round(y1 * height / 1080),
+                        region = slot_frame[round(y0 * height / 1080):round(y1 * height / 1080),
                                        round(x0 * width / 1920):round(x1 * width / 1920)]
                         small = cv2.resize(region, (32, 32), interpolation=cv2.INTER_AREA)
                         slots.append(cv2.cvtColor(small, cv2.COLOR_BGR2LAB).astype(np.int16))
                     for x0, x1, y0, y1 in ((235, 400, 60, 225), (100, 205, 50, 155)):
-                        region = frame[round(y0 * height / 1080):round(y1 * height / 1080),
+                        region = slot_frame[round(y0 * height / 1080):round(y1 * height / 1080),
                                        round(x0 * width / 1920):round(x1 * width / 1920)]
                         hsv = cv2.cvtColor(region, cv2.COLOR_BGR2HSV)
                         h, w = hsv.shape[:2]

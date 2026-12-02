@@ -6,6 +6,9 @@ from pathlib import Path
 import cv2
 import numpy as np
 
+from mktracker.frame_geometry import screen_reader
+from mktracker.detection.item_geometry import ItemHudLocator
+
 
 ITEM_NAMES = {
     "banana": "Banana", "double_banana": "Two Bananas",
@@ -39,6 +42,7 @@ class HudItemReader:
     """
 
     def __init__(self) -> None:
+        self.locator = ItemHudLocator()
         self.templates = []
         self.golden_flash_templates = []
         for path in sorted((Path(__file__).parent / "item_templates").glob("*.png")):
@@ -133,7 +137,7 @@ class HudItemReader:
         return ((right_edges > 15).mean() >= .6 and
                 (bottom_edges > 15).mean() >= .6)
 
-    def read(self, frame: np.ndarray) -> str | None:
+    def _read_main_fixed(self, frame: np.ndarray) -> str | None:
         height, width = frame.shape[:2]
         if width < 640 or height < 360:
             return None
@@ -179,7 +183,7 @@ class HudItemReader:
                     return "golden_mushroom"
         return None
 
-    def read_secondary(self, frame: np.ndarray) -> str | None:
+    def _read_secondary_fixed(self, frame: np.ndarray) -> str | None:
         """Read a known item in the smaller reserve slot, if visible."""
         height, width = frame.shape[:2]
         if width < 640 or height < 360:
@@ -194,3 +198,52 @@ class HudItemReader:
             return matched
         return self._match_icon(cv2.resize(crop, (165, 165),
                                            interpolation=cv2.INTER_AREA), "reserve")
+
+    def _read_located(self, frame: np.ndarray, *, reserve: bool, locate=None) -> str | None:
+        read = self._read_secondary_fixed if reserve else self._read_main_fixed
+        value = read(frame)
+        if value is not None:
+            return value
+        geometry = locate() if locate is not None else self.locator.locate(frame)
+        if geometry is None:
+            return None
+        value = read(geometry.align(frame))
+        if value is not None or geometry.score < .45:
+            return value
+        # Strong outline evidence may locate a rasterized edge a pixel away.
+        # Require agreement across nearby crops rather than choosing any hit.
+        votes = [value for dx in (-1, 0, 1) for dy in (-1, 0, 1)
+                 if (value := read(geometry.align(frame, dx=dx, dy=dy))) is not None]
+        return votes[0] if len(votes) >= 3 and len(set(votes)) == 1 else None
+
+    @screen_reader
+    def read(self, frame: np.ndarray) -> str | None:
+        """Read the main item using the current frame's slot geometry."""
+        return self._read_located(frame, reserve=False)
+
+    @screen_reader
+    def read_secondary(self, frame: np.ndarray) -> str | None:
+        """Read the reserve item using the current frame's slot geometry."""
+        return self._read_located(frame, reserve=True)
+
+    @screen_reader
+    def read_pair(self, frame: np.ndarray) -> tuple[str | None, str | None]:
+        """Read both slots while validating their shared geometry only once."""
+        checked = False
+        geometry = None
+
+        def locate():
+            nonlocal checked, geometry
+            if not checked:
+                geometry = self.locator.locate(frame)
+                checked = True
+            return geometry
+
+        return (self._read_located(frame, reserve=False, locate=locate),
+                self._read_located(frame, reserve=True, locate=locate))
+
+    @screen_reader
+    def aligned_frame(self, frame: np.ndarray) -> np.ndarray | None:
+        """Use the same visible slot frames for recorded roulette-motion cues."""
+        geometry = self.locator.locate(frame)
+        return geometry.align(frame) if geometry is not None else None

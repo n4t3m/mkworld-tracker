@@ -1,3 +1,34 @@
+# Rules-screen fixtures
+
+`match_settings/12p-first-frame.jpg` is the earlier recording's rules card;
+`match_settings/12p-capture-leading-digit.png` is the saved settings frame from
+local match `20261130_191357`. Both visibly show 150cc, Two Teams, Normal,
+No COM, 12 Races, and 10 seconds. The earlier card is approximately 46 pixels
+farther right. The second frame exposed a fixed crop cutting off the leading
+`1` and reading `2 Races` with high model confidence.
+
+`test_match_settings_model.py` verifies both originals plus generated 720p,
+asymmetric horizontal/vertical padding, and JPEG quality-60 versions. These
+transformations test capture geometry and compression; they are not additional
+independent recordings. Missing-banner variants must not start a match.
+
+Run `uv run python scripts/audit_rules_fixtures.py` from the repository root
+with the dark checkpoint configured to audit every image fixture as a rules
+positive/negative. It also checks resizing, asymmetric padding, and JPEG
+compression for full screenshots and writes per-image results to
+`analysis/rules-fixture-audit.json`. The two rules fixtures above are the
+positive labels; unexpected matches elsewhere require visual review. Small
+HUD crops are checked as negatives, not treated as full screenshots.
+
+Run `uv run python scripts/audit_hud_geometry.py` to compare position, coin,
+lap, main-item and reserve-item readings before and after resizing/asymmetric
+padding. It includes full screenshots and reconstructs the documented HUD
+crops at their test coordinates. The per-image output is
+`analysis/hud-geometry-audit.json`. This measures output stability, not accuracy:
+lost readings, newly available readings and changed values are separate, and
+new readings need visual review. Rules-card alignment is specific to rules
+screens; it must not be applied to unrelated HUDs or result tables.
+
 # Result-screen fixtures
 
 These images cover two different screens. **Race results** appear after each

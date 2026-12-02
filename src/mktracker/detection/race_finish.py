@@ -7,6 +7,8 @@ import logging
 import cv2
 import numpy as np
 
+from mktracker.frame_geometry import screen_reader
+
 logger = logging.getLogger(__name__)
 
 # Tight ROI around where the FINISH! text sits (x1, y1, x2, y2 normalised).
@@ -73,6 +75,7 @@ _CENTROID_Y_MAX = 0.50
 class RaceFinishDetector:
     """Detects the FINISH! banner displayed at the end of a race."""
 
+    @screen_reader
     def is_active(self, frame: np.ndarray) -> bool:
         """Return True if *frame* shows the fully-displayed FINISH! text."""
         h, w = frame.shape[:2]

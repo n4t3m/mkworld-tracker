@@ -337,7 +337,10 @@ def test_model_result_grid_reads_colored_12p_without_legacy_name_ocr(monkeypatch
     assert result["type"] == "race"
     assert list(result["row_centers"]) == list(range(1, 13))
     assert result["results"] == []
-    assert result["name_crop_x"] == (.68, .89)
+    # A one-pixel codec border can be removed internally; public crop
+    # coordinates are translated back to this original screenshot.
+    assert all(abs(round(actual * frame.shape[1]) - round(expected * frame.shape[1])) <= 1
+               for actual, expected in zip(result["name_crop_x"], (.68, .89)))
     assert _colored_room_size(result) == 12
     assert len(reads) == 1
 
@@ -418,14 +421,16 @@ def test_four_team_colored_24p_result_keeps_yellow_and_green_rows():
     from mktracker.video_analysis import _colored_room_size, has_race_point_differentials, has_result_table
 
     # t2MFiGRmP-g at 2:41: red, blue, yellow and green rows all contribute
-    # to the 24-player result grid. Its bars are shifted left of the 12p table.
+    # to a 24-player result grid, but this top page alone cannot establish
+    # room size: capture offsets also move 12-player tables horizontally.
     fixture = Path(__file__).parent / "fixtures" / "video_analysis" / "race-results-colored-4team-24p.jpg"
     frame = cv2.imread(str(fixture))
     result = RaceResultDetector().detect(frame, teams=True, model_only=True)
     assert result is not None and result["type"] == "race"
     assert list(result["row_centers"]) == list(range(1, 13))
     assert result["name_crop_x"][0] < .66
-    assert _colored_room_size(result) == 24
+    assert result["grid_capacity"] is None
+    assert _colored_room_size(result) == 12  # Minimum proven by visible ranks.
     assert has_result_table(frame)
     assert has_race_point_differentials(frame)
 
@@ -818,3 +823,69 @@ def test_review_displays_frame_agreement_and_uncertainty(video, tmp_path, monkey
         assert loaded.races[0].placement_evidence["1"]["frames"] == 5
     finally:
         window.close()
+
+
+def test_interleaved_sample_fills_a_twelve_player_name_gap():
+    from collections import deque
+    from types import SimpleNamespace
+
+    from mktracker.detection.name_consensus import PlacementConsensus
+    from mktracker.video_analysis import _fill_colored_scroll_gaps
+
+    votes = PlacementConsensus()
+    votes.add({"results": [(rank, f"Player {rank}") for rank in range(1, 13) if rank != 3]})
+    frame = np.zeros((8, 8, 3), dtype=np.uint8)
+    grid = {"type": "race", "row_centers": {3: 4}, "name_crop_x": (.68, .89)}
+    detector = SimpleNamespace(detect=lambda *_args, **_kwargs: grid)
+    reader = SimpleNamespace(read=lambda *_args: {"type": "race", "results": [(3, "TC JDC")]})
+
+    assert _fill_colored_scroll_gaps(votes, deque([(1, frame)]), detector, reader)
+    assert dict(votes.placements())[3] == "TC JDC"
+    assert len(votes.placements()) == 12
+
+
+@pytest.mark.parametrize("left", [.65, .68, .80])
+def test_analysis_waits_for_scrolling_tail_after_repeated_twelve_rows(video, tmp_path, monkeypatch, left):
+    """The first twelve supported names must not hide the rest of a 24p board."""
+    import mktracker.video_analysis as analysis
+    monkeypatch.chdir(tmp_path)
+
+    class Frames:
+        index = -1
+        def isOpened(self): return True
+        def get(self, prop): return 2 if prop == cv2.CAP_PROP_FPS else 24
+        def grab(self):
+            self.index += 1
+            return self.index < 24
+        def retrieve(self):
+            return True, np.full((18, 32, 3), int(self.index >= 12), np.uint8)
+        def release(self): pass
+
+    class Reader:
+        disabled = False
+        @staticmethod
+        def available(): return True
+        @staticmethod
+        def color_available(): return True
+        def __init__(self, **kwargs): pass
+        def read(self, frame, result): return result
+        def close(self): pass
+
+    def detect(_self, frame, **kwargs):
+        ranks = range(13, 25) if frame[0, 0, 0] else range(1, 13)
+        return {"type": "race", "results": [(rank, f"Player{rank:02d}") for rank in ranks],
+                "row_centers": {rank: rank * 30 for rank in ranks},
+                "name_crop_x": (left, left + .15),
+                "confidences": {rank: 99 for rank in ranks}}
+
+    monkeypatch.setattr(analysis.cv2, "VideoCapture", lambda _: Frames())
+    monkeypatch.setattr(analysis, "NameModelReader", Reader)
+    monkeypatch.setattr(analysis.TrackSelectDetector, "has_player_panel", lambda _: False)
+    monkeypatch.setattr(analysis, "read_race_start_card_model", lambda *_: None)
+    monkeypatch.setattr(analysis.RaceFinishDetector, "is_active", lambda *_: False)
+    monkeypatch.setattr(analysis, "has_race_point_differentials", lambda _: True)
+    monkeypatch.setattr(analysis.RaceResultDetector, "detect", detect)
+    monkeypatch.setattr(analysis, "_fill_colored_scroll_gaps", lambda *_: False)
+    timeline = analysis.analyze_video(str(video))
+    assert timeline.complete
+    assert timeline.races[0].placements == [[rank, f"Player{rank:02d}"] for rank in range(1, 25)]

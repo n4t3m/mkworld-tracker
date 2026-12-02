@@ -32,10 +32,52 @@ def test_settings_model_path_parses_six_values_without_tesseract(monkeypatch):
 
 
 @pytest.mark.skipif(not NameModelReader.available(), reason="Optional local model is unavailable")
-def test_local_model_reads_real_settings_card():
-    frame = cv2.imread(str(_FRAME))
+@pytest.mark.parametrize("filename", ["12p-first-frame.jpg", "12p-capture-leading-digit.png"])
+@pytest.mark.parametrize("variant", ["original", "720p", "side_padding", "top_padding", "recompressed"])
+def test_local_model_reads_real_settings_card(filename, variant):
+    frame = cv2.imread(str(_FRAME.parent / filename))
+    if variant == "720p":
+        frame = cv2.resize(frame, (1280, 720))
+    elif variant == "side_padding":
+        frame = cv2.copyMakeBorder(frame, 0, 0, 160, 40, cv2.BORDER_CONSTANT)
+    elif variant == "top_padding":
+        frame = cv2.copyMakeBorder(frame, 90, 10, 0, 0, cv2.BORDER_CONSTANT)
+    elif variant == "recompressed":
+        _, encoded = cv2.imencode(".jpg", frame, [cv2.IMWRITE_JPEG_QUALITY, 60])
+        frame = cv2.imdecode(encoded, cv2.IMREAD_COLOR)
     reader = NameModelReader()
     try:
         assert MatchSettingsDetector(reader).detect(frame) == _EXPECTED
     finally:
         reader.close()
+
+
+@pytest.mark.parametrize("filename", ["12p-first-frame.jpg", "12p-capture-leading-digit.png"])
+def test_unconfirmed_card_does_not_start_match(filename):
+    frame = cv2.imread(str(_FRAME.parent / filename))
+    frame[990:] = 0  # Card alone, without the rules-decided confirmation.
+
+    class Reader:
+        disabled = False
+
+        def predict_crops(self, crops):
+            assert len(crops) == 1
+            return [("", 0)]
+
+    assert MatchSettingsDetector(Reader()).detect(frame) is None
+
+
+@pytest.mark.parametrize("filename", [
+    "bad_gameplay_naples.png", "bad_player_list_06.png",
+    "bad_twoteams_midrace_standings.png", "12p-vod-final.jpg",
+])
+def test_other_screens_are_rejected_before_ocr(filename):
+    frame = cv2.imread(str(_FRAME.parents[1] / "match_results" / filename))
+
+    class Reader:
+        disabled = False
+
+        def predict_crops(self, crops):
+            pytest.fail("Non-settings screen reached rules OCR")
+
+    assert MatchSettingsDetector(Reader()).detect(frame) is None

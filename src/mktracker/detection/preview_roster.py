@@ -6,6 +6,8 @@ from typing import TYPE_CHECKING
 import cv2
 import numpy as np
 
+from mktracker.frame_geometry import screen_reader
+
 from mktracker.detection.team_results import _binary, _read_sheet
 from mktracker.detection.name_consensus import name_key, similar_names
 
@@ -13,21 +15,36 @@ if TYPE_CHECKING:
     from mktracker.detection.name_model import NameModelReader
 
 
-def read_preview_names(frame: np.ndarray, reader: NameModelReader | None = None,
-                       *, return_slots: bool = False):
+def _preview_boxes(frame: np.ndarray) -> list[tuple[int, int, int, int]]:
     h, w = frame.shape[:2]
     hsv = cv2.cvtColor(frame, cv2.COLOR_BGR2HSV)
     hue, sat, val = cv2.split(hsv)
     colored = (((hue < 12) | (hue > 170) | ((hue > 95) & (hue < 125))) & (sat > 120) & (val > 95)).astype(np.uint8) * 255
     boxes = []
-    for left, right in [(.025, .308), (.308, .59)]:
-        x0, x2 = int(w * left), int(w * right)
-        mask = cv2.morphologyEx(colored[:, x0:x2], cv2.MORPH_CLOSE, np.ones((1, 21), np.uint8))
-        contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
-        for contour in contours:
-            x, y, bw, bh = cv2.boundingRect(contour)
-            if w * .15 < bw < w * .31 and h * .035 < bh < h * .09 and y + bh < h * .93:
-                boxes.append((y, x + x0, bw, bh))
+    # Locate complete bars before assigning columns. A fixed vertical divider
+    # cuts into the second column when the source has a horizontal offset.
+    # Keep the close kernel narrower than the genuine gap between columns.
+    gap_kernel = 2 * int(w * 2 / 1920) + 1
+    mask = cv2.morphologyEx(colored[:, :round(w * .65)], cv2.MORPH_CLOSE,
+                           np.ones((1, gap_kernel), np.uint8))
+    contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    for contour in contours:
+        x, y, bw, bh = cv2.boundingRect(contour)
+        if w * .15 < bw < w * .31 and h * .035 < bh < h * .09 and y + bh < h * .93:
+            boxes.append((y, x, bw, bh))
+    return boxes
+
+
+@screen_reader
+def preview_slot_count(frame: np.ndarray) -> int:
+    """Count visible preview slots independently of reading their text."""
+    return len(_preview_boxes(frame))
+
+
+@screen_reader
+def read_preview_names(frame: np.ndarray, reader: NameModelReader | None = None,
+                       *, return_slots: bool = False):
+    boxes = _preview_boxes(frame)
     if len(boxes) < 3:
         return ([], 0) if return_slots else []
     cells = []
@@ -94,9 +111,15 @@ class PreviewRoster:
     def complete(self) -> bool:
         """Stop model reads once two 12-slot pages establish the full roster."""
         return (self._reader is not None and not self._reader.disabled
-                and len(self._slot_counts) >= 2
-                and self._slot_counts[-2:] == [12, 12]
+                and self.visible_slot_count() == 12
                 and len(self.names()) >= 12)
+
+    def visible_slot_count(self) -> int | None:
+        """Return an occupied slot count supported by two preview frames."""
+        if len(self._slot_counts) < 2:
+            return None
+        previous, latest = self._slot_counts[-2:]
+        return latest if previous == latest and latest > 0 else None
 
     def names(self) -> list[str]:
         remaining = dict(self._reads)

@@ -5,12 +5,14 @@ from difflib import SequenceMatcher
 
 import cv2
 import numpy as np
+from mktracker.frame_geometry import screen_reader
 import pytesseract
 
 from mktracker.detection.font_symbols import correct_symbol_words
 from mktracker.detection.result_grid import rank_origin
 
 
+@screen_reader
 def has_dark_bar_contrast(frame: np.ndarray) -> bool:
     """Find the dark result overlay's left edge against the gameplay scene."""
     h, w = frame.shape[:2]
@@ -117,6 +119,7 @@ def _highlighted_rank(frame: np.ndarray, band: tuple[int, int], reader=None) -> 
     return int(rank_text), confidence
 
 
+@screen_reader
 def read_highlighted_row(frame: np.ndarray) -> tuple[int, str, float, float] | None:
     """Read the yellow player row, which can stay pinned during scrolling."""
     band = _highlighted_band(frame)
@@ -134,6 +137,7 @@ def read_highlighted_row(frame: np.ndarray) -> tuple[int, str, float, float] | N
     return rank, name, confidence, rank_confidence
 
 
+@screen_reader
 def add_highlighted_row(result: dict, frame: np.ndarray) -> dict:
     if result.get("type") != "race":
         return result

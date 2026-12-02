@@ -7,6 +7,8 @@ import json
 import time
 from pathlib import Path
 
+from mktracker.frame_geometry import FRAME_GEOMETRY_VERSION
+
 
 def timestamp(seconds: float) -> str:
     seconds = max(0, int(seconds))
@@ -51,7 +53,8 @@ class VideoTimeline:
 
     @property
     def cache_path(self) -> Path:
-        key = hashlib.sha256(f"{self.source}|{self.size}|{self.modified_ns}".encode()).hexdigest()[:20]
+        identity = f"{self.source}|{self.size}|{self.modified_ns}|geometry={FRAME_GEOMETRY_VERSION}"
+        key = hashlib.sha256(identity.encode()).hexdigest()[:20]
         return Path("video_timelines") / f"{key}.json"
 
     def save(self) -> None:

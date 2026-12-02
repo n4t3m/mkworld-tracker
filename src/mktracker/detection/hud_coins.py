@@ -4,7 +4,10 @@ from pathlib import Path
 import cv2
 import numpy as np
 
+from mktracker.frame_geometry import screen_reader
 
+
+@screen_reader
 def coin_regions(frame: np.ndarray, *, output_width: int = 150) -> list[np.ndarray]:
     """Locate compact gold coin icons within the lower-left HUD search area.
 
@@ -18,7 +21,10 @@ def coin_regions(frame: np.ndarray, *, output_width: int = 150) -> list[np.ndarr
         return []
     # Work at a bounded resolution; do not assume black bars are present.
     area = frame[round(h * .7):, :round(w * .35)]
-    area = cv2.resize(area, (672, 324), interpolation=cv2.INTER_LINEAR)
+    # Preserve the icon's aspect ratio. Stretching this search area into a
+    # fixed rectangle deforms digits when the capture has asymmetric bars.
+    area = cv2.resize(area, (round(area.shape[1] * 324 / area.shape[0]), 324),
+                      interpolation=cv2.INTER_CUBIC)
     hsv = cv2.cvtColor(area, cv2.COLOR_BGR2HSV)
     gold = cv2.inRange(hsv, (16, 130, 140), (39, 255, 255))
     n, _, stats, _ = cv2.connectedComponentsWithStats(gold)
@@ -30,7 +36,8 @@ def coin_regions(frame: np.ndarray, *, output_width: int = 150) -> list[np.ndarr
         scale = height / 40
         left = x + width / 2 - 41 * scale
         top = y + height / 2 - 34 * scale
-        if left < 0 or top < 0 or left + output_width * scale > 672 or top + 70 * scale > 324:
+        if (left < 0 or top < 0 or left + output_width * scale > area.shape[1]
+                or top + 70 * scale > area.shape[0]):
             continue
         transform = np.float32([[scale, 0, left], [0, scale, top]])
         regions.append(cv2.warpAffine(area, transform, (output_width, 70),
@@ -77,6 +84,23 @@ class HudCoinReader:
         self.templates = [(int(p.stem), cv2.imread(str(p), 0) > 127)
                           for p in sorted((Path(__file__).parent / "coin_templates").glob("*.png"))]
 
+    def _read_digit(self, ink: np.ndarray) -> int | None:
+        for align in (False, True):
+            scores = []
+            for value, template in self.templates:
+                candidates = [template]
+                if align:
+                    padded = np.pad(template, 1)
+                    candidates = [padded[y:y+40, x:x+28] for y in range(3) for x in range(3)]
+                score = max(np.count_nonzero(ink & candidate) /
+                            max(1, np.count_nonzero(ink | candidate)) for candidate in candidates)
+                scores.append((score, value))
+            scores.sort(reverse=True)
+            if len(scores) >= 2 and scores[0][0] >= .80 and scores[0][0] - scores[1][0] >= .08:
+                return scores[0][1]
+        return None
+
+    @screen_reader
     def read(self, frame: np.ndarray) -> int | None:
         masks = coin_digits(frame)
         if len(masks) != 2:
@@ -84,11 +108,9 @@ class HudCoinReader:
         values = []
         for mask in masks:
             ink = mask > 127
-            scores = sorted([(np.count_nonzero(ink & template) /
-                              max(1, np.count_nonzero(ink | template)), value)
-                             for value, template in self.templates], reverse=True)
-            if len(scores) < 2 or scores[0][0] < .80 or scores[0][0] - scores[1][0] < .08:
+            value = self._read_digit(ink)
+            if value is None:
                 return None
-            values.append(scores[0][1])
+            values.append(value)
         count = values[0] * 10 + values[1]
         return count if count <= 20 else None
