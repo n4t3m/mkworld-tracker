@@ -24,6 +24,18 @@ paths; current source and this handoff take precedence over those descriptions.
 
 ## Code map
 
+- `src/mktracker/frame_geometry.py`: shared full-scene capture alignment at
+  screen-reader boundaries, live/video capture and recorded analysis. It strips
+  evidenced dark padding and preserves uncertain/sparse frames. Result-grid
+  metadata stays in the caller's coordinates; never apply an aligned grid to a
+  raw screenshot without conversion. `tests/test_frame_geometry.py` checks the
+  full screenshot corpus, asymmetric padding, source-coordinate crops and cache
+  invalidation. Timeline cache identity includes the frame-geometry version;
+  legacy cache files are preserved but regenerated on next review.
+- `detection/item_geometry.py` and `item_slot_templates/`: current-frame reserve
+  outline detection plus main-outline corroboration aligns both item slots and
+  recorded roulette-motion crops. Geometric hints are revalidated every frame;
+  never retain an item value across seeks, hidden HUDs or source changes.
 - `src/mktracker/detection/hud_coins.py` and `coin_templates/`: local two-digit
   coin matching anchored to a detected gold coin icon in the lower-left region.
   Icon diameter supplies crop scale; do not restore recording-specific offsets.
@@ -60,6 +72,17 @@ paths; current source and this handoff take precedence over those descriptions.
   available in installed packages.
 - `src/mktracker/ui/main_window.py`: Video Review position, coin, lap and item labels, playback,
   seeking, independent live capture and background video-analysis thread.
+- `review_playback.py`: bounded background HUD reads during recorded playback.
+  Frames and their readings are published together in time order. Seek, pause,
+  source and mode changes invalidate pending results; paused seeks remain direct
+  current-frame reads. Worker processes use spawn so they do not inherit Qt state.
+  Keep startup code behind the usual `__main__` guard in playback harnesses.
+- `live_tracking.py` and `capture/live_reader.py`: serialized live state/control
+  work and independent latest-frame capture, keeping OCR and camera reads off Qt.
+  Do not accumulate detection frames while OCR is busy.
+- `detection/template_correlation.py`: shared transforms for the existing HUD
+  template scores. Search regions, scales and acceptance thresholds are preserved;
+  numerical equivalence tests compare these scores with OpenCV.
 - `src/mktracker/video_analysis.py`: recorded race boundaries and result-name
   analysis. `video_timeline.py`: cached race metadata, independent of playback.
 - `team_results.py`, `name_consensus.py`, `preview_roster.py`,

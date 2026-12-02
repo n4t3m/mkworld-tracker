@@ -149,6 +149,13 @@ uv run mktracker
 
 ### Recorded-video review
 
+All screen readers share game-image alignment for dark capture borders and
+offsets, including live tracking, video analysis and saved screenshot rereads.
+Position, coin/lap and item readers also locate their visible HUD shapes rather
+than requiring a crop offset for each recording. Hidden or ambiguous displays
+remain unknown. Older video-analysis caches are regenerated on next open;
+their existing files and saved match history are preserved.
+
 In **Custom Room**, **Race position** above the video reads the current frame's
 HUD locally during playback and after seeking, including while paused. A dash
 means the HUD is hidden or the shape is uncertain; the previous position is
@@ -172,6 +179,9 @@ It is connected only to Video Review, not live tracking, and does not yet save
 a position history to the timeline.
 Video Review previews 60 fps sources at up to 30 displayed frames per second
 while following the source clock, so HUD matching does not slow playback.
+Playback reads HUDs in bounded background jobs and displays each frame with
+its own readings. Late results cannot overwrite a newer frame, a seek or a
+mode change. Paused seeks read the selected frame directly.
 The review timeline and names sit beside the video to preserve preview height;
 **Hide details** expands the video area when reviewing a frame closely.
 
@@ -317,13 +327,18 @@ screens during initial video analysis and **Refresh Names**. A separate colored
 checkpoint handles colored result screens and preview rosters; set
 `NAME_OCR_COLOR_CONFIG` and `NAME_OCR_COLOR_CHECKPOINT` to enable it. The colored model's
 reads are checked against visible tag symbols and word spacing across the
-board; ambiguous raised symbols remain marked for review. A complete colored
-12-player board can stop sampling once each name has three supporting frames.
+board; ambiguous raised symbols remain marked for review. Result sampling
+continues through the overall-standings transition: twelve visible rows can
+also be the top page of a 24-player room.
 Video Review also stops reading a 12-player course-preview roster once two
 frames establish all 12 names, reducing repeated model work during full scans.
 The configured checkpoints also read course selections, room settings, live
 player lists, and final-standings names and scores. Yellow and green match
 standings use the colored checkpoint when available.
+Room rules detection locates the white settings card before cropping its values
+and confirmation banner. This accommodates capture offsets, resizing, and modest
+padding without a recording-specific crop. Tests cover two real 12-race cards
+and transformed copies; other rule-card layouts still need captured examples.
 Video Review can also start a race from the trained model's read of the
 countdown course card when the recording cuts away before the map preview.
 The card must match a known course; its timestamp is treated as a sampled
@@ -341,6 +356,13 @@ installed, `NAME_OCR_PADDLEOCR` to the PaddleOCR source directory,
 `.env.example` lists the keys. The config's `character_dict_path` must also
 point to the model's character list. The app keeps one worker loaded per
 configured checkpoint while reading result frames.
+On supported SVTR_LCNet checkpoints, the worker caches an optimized CPU
+inference graph using the same weights and input preprocessing. The cache is
+rebuilt when the checkpoint, model source, runtime version or configuration
+changes; unsupported graphs and inference failures use the dynamic reader.
+The first read still includes model startup. Live capture and tracking run on
+background workers so OCR does not block the interface. While tracking is busy,
+new frames replace old capture frames rather than building a delayed queue.
 If a checkpoint is unavailable or a screen layout is not recognized, the
 existing OCR reader remains available. Live rank checks the trained dark model
 against the visible HUD shape, using the local shape read when the model misses

@@ -47,6 +47,7 @@ tests/fixtures/name_ocr*/
 testdata/
 captured_frames/
 analysis/
+/analysis-*.log
 
 # Local experiment scripts
 sample_race_results.py
