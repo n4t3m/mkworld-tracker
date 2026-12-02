@@ -92,6 +92,10 @@ display their names without artwork until dedicated icons are available.
 
 The app reads frames from a USB capture card via the platform's native video backend (DirectShow on Windows, AVFoundation on macOS, V4L2 on Linux) and lets you pick the device from the source dropdown in the toolbar. Any card that can deliver a **1920x1080** feed from your Switch will work — the detection ROIs and OCR thresholds are tuned against that resolution.
 
+Startup and **Refresh** list device names without starting video streams.
+Choose a source explicitly to start capture; the first camera is not opened
+automatically. Refresh keeps an already selected device when it is still listed.
+
 ### Tesseract OCR
 
 The program utilizes the Tesseract binary for OCR. It must be installed separately prior to running this application.

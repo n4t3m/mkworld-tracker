@@ -334,6 +334,7 @@ class MainWindow(QMainWindow):
 
         self._combo = QComboBox()
         self._combo.setMinimumWidth(200)
+        self._combo.setPlaceholderText("Select a video source…")
         self._combo.currentIndexChanged.connect(self._on_source_changed)
         toolbar.addWidget(self._combo)
 
@@ -1466,22 +1467,38 @@ class MainWindow(QMainWindow):
 
     def _refresh_sources(self) -> None:
         self._sources_loaded = True
-        self.statusBar().showMessage("Scanning for video sources...")
-        self._sources = enumerate_sources()
+        selected = self._combo.currentIndex()
+        previous = self._sources[selected] if 0 <= selected < len(self._sources) else None
+        try:
+            sources = enumerate_sources()
+        except Exception:
+            logger.exception("Could not list video sources")
+            self.statusBar().showMessage("Could not list video sources. Click Refresh to retry.")
+            return
+        self._sources = sources
+
+        def identity(source):
+            return source.get("path") or (source["index"], source["label"])
+
+        selected = next((index for index, source in enumerate(sources)
+                         if previous is not None and identity(source) == identity(previous)), -1)
 
         self._combo.blockSignals(True)
         self._combo.clear()
         if self._sources:
             for src in self._sources:
                 self._combo.addItem(src["label"], userData=src["index"])
-            self._combo.blockSignals(False)
-            self._combo.setCurrentIndex(0)
-            self._on_source_changed(0)
+            self._combo.setCurrentIndex(selected)
         else:
             self._combo.addItem("No sources found")
-            self._combo.blockSignals(False)
-            self._live_capture.close()
-            self.statusBar().showMessage("No video sources detected.")
+        self._combo.blockSignals(False)
+        if selected < 0:
+            self._live_open_future = None
+            self._live_reader.release(self._live_capture)
+            self._live_last_frame = None
+            self._video_label.setText("Select a video source to start the preview.")
+            self.statusBar().showMessage("Select a video source to start capture." if sources
+                                         else "No video sources detected.")
 
     def _on_source_changed(self, combo_index: int) -> None:
         if combo_index < 0 or combo_index >= len(self._sources):

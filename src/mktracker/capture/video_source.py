@@ -1,9 +1,11 @@
 from __future__ import annotations
 
 import sys
+import logging
 
 import cv2
 import numpy as np
+from cv2_enumerate_cameras import enumerate_cameras, supported_backends
 
 from mktracker.frame_geometry import game_frame
 
@@ -19,17 +21,18 @@ def _select_capture_backend() -> int:
 
 
 _CAPTURE_BACKEND = _select_capture_backend()
+logger = logging.getLogger(__name__)
 
 
 def enumerate_sources(max_index: int = 10) -> list[dict]:
-    """Probe camera indices and return those that open successfully."""
-    sources = []
-    for i in range(max_index):
-        cap = cv2.VideoCapture(i, _CAPTURE_BACKEND)
-        if cap.isOpened():
-            sources.append({"index": i, "label": f"Camera {i}"})
-            cap.release()
-    return sources
+    """List device metadata without opening camera streams."""
+    if _CAPTURE_BACKEND not in supported_backends:
+        logger.warning("Passive source discovery is unavailable for this capture backend")
+        return []
+    return [{"index": camera.index, "label": camera.name or f"Camera {camera.index}",
+             "path": camera.path}
+            for camera in enumerate_cameras(_CAPTURE_BACKEND)
+            if 0 <= camera.index < max_index]
 
 
 class VideoCapture:
