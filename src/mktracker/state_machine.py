@@ -16,6 +16,7 @@ import numpy as np
 
 from mktracker.frame_geometry import screen_reader
 
+from mktracker.detection.cumulative_results import read_cumulative_rows
 from mktracker.detection.match_results import MatchResultDetector
 from mktracker.detection.match_results_model import reconcile_final_rows
 from mktracker.detection.match_settings import MatchSettings, MatchSettingsDetector
@@ -27,7 +28,7 @@ from mktracker.detection.hud_rank_model import read_finish_rank
 from mktracker.detection.race_results import RaceResultDetector
 from mktracker.detection.name_model import NameModelReader
 from mktracker.detection.name_consensus import PlacementConsensus
-from mktracker.detection.preview_roster import PreviewRoster
+from mktracker.detection.preview_roster import PreviewRoster, preview_slot_count
 from mktracker.detection.track_select import TrackSelectDetector
 from mktracker.detection.vote_banner import VoteBannerDetector
 from mktracker.debug_config import load_debug_mode
@@ -234,6 +235,11 @@ class GameStateMachine:
         # itself to the original match's on-disk record.
         self._match_seq: int = 0
         self._pending_track: str | None = None
+        self._pending_team_preview: np.ndarray | None = None
+        self._preview_slots: int | None = None
+        self._last_local_results_job: threading.Thread | None = None
+        self._cumulative_frames: collections.deque[np.ndarray] = collections.deque(maxlen=10)
+        self._last_cumulative_sample = float("-inf")
 
         self._name_model = NameModelReader() if NameModelReader.available() else None
         self._color_name_model = (NameModelReader(color=True)
@@ -266,6 +272,8 @@ class GameStateMachine:
         self._race_name_votes = PlacementConsensus()
         self._race_team_color_votes: dict[int, collections.Counter[str]] = {}
         self._race_overall_frames = 0
+        self._local_result_streak = 0
+        self._result_reader_mode: str | None = None
         self._seen_race_results = False
         self._colored_results_seen = False
         self._colored_result_absent_since: float | None = None
@@ -369,12 +377,19 @@ class GameStateMachine:
         self._current_race = 0
         self._match_completed_at = None
         self._pending_track = None
+        self._pending_team_preview = None
+        self._preview_slots = None
+        self._last_local_results_job = None
+        self._cumulative_frames.clear()
+        self._last_cumulative_sample = float("-inf")
         self._preview_roster = PreviewRoster(self._color_name_model)
         self._race_placements = {}
         self._race_placement_quality = {}
         self._race_name_votes = PlacementConsensus()
         self._race_team_color_votes = {}
         self._race_overall_frames = 0
+        self._local_result_streak = 0
+        self._result_reader_mode = None
         self._seen_race_results = False
         self._colored_results_seen = False
         self._colored_result_absent_since = None
@@ -540,7 +555,12 @@ class GameStateMachine:
             return
         self._pending_track = result["track_name"]
         self._preview_roster = PreviewRoster(self._color_name_model)
-        self._preview_roster.add(frame)
+        self._preview_slots = None
+        if (self._match_settings is not None and self._match_settings.teams == "Two Teams"
+                and self._race_result_model is not None and not self._race_result_model.disabled):
+            self._pending_team_preview = frame.copy()
+        else:
+            self._preview_roster.add(frame)
         race_num = len(self._races) + 1
         self._save_race_frame(frame, race_num, "track")
         # Dispatch vote-banner search asynchronously — it must not block
@@ -554,6 +574,32 @@ class GameStateMachine:
         self._transition(GameState.READING_PLAYERS_IN_RACE)
 
     def _handle_reading_players(self, frame: np.ndarray) -> None:
+        if self._pending_team_preview is not None:
+            elapsed = time.monotonic() - self._state_entered_at
+            if not self._track_detector.has_player_panel(frame):
+                if elapsed < 1.5:
+                    return
+                frame = self._pending_team_preview
+            first = self._pending_team_preview
+            first_slots = preview_slot_count(first)
+            second_slots = preview_slot_count(frame)
+            if elapsed < 1.5 and (first_slots != second_slots or not second_slots):
+                # Course text can appear before its roster animates in.
+                # Compare two settled counts before selecting a room reader.
+                if second_slots >= first_slots:
+                    self._pending_team_preview = frame.copy()
+                return
+            self._pending_team_preview = None
+            if first_slots == second_slots and first_slots > 0:
+                self._preview_slots = first_slots
+            race_index = len(self._races)
+            self._begin_race(frame, ())
+            threading.Thread(
+                target=self._read_team_preview,
+                args=(first, frame.copy(), race_index, self._match_seq, self._match_dir),
+                name=f"race-{race_index + 1}-preview", daemon=True,
+            ).start()
+            return
         use_teams = (
             self._match_settings is not None
             and self._match_settings.teams != "No Teams"
@@ -571,7 +617,9 @@ class GameStateMachine:
         )
         if preview_names and len(preview_names) >= len(player_names):
             player_names = tuple(preview_names)
+        self._begin_race(frame, player_names)
 
+    def _begin_race(self, frame: np.ndarray, player_names: tuple[str, ...]) -> None:
         race = RaceInfo(track_name=self._pending_track, players=player_names)
         self._races.append(race)
         self._save_race_frame(frame, len(self._races), "players")
@@ -584,6 +632,35 @@ class GameStateMachine:
         self._pending_track = None
         self._save_match_record()
         self._transition(GameState.WAITING_FOR_RACE_END)
+
+    def _read_team_preview(
+        self, first: np.ndarray, second: np.ndarray, race_index: int,
+        match_seq: int, match_dir: Path | None,
+    ) -> None:
+        roster = PreviewRoster(self._race_result_model)
+        with self._race_result_model_lock:
+            roster.add(first)
+            roster.add(second)
+        names = tuple(roster.names())
+        with self._dark_race_result_model_lock:
+            fallback = PlayerReader(self._dark_race_result_model).read_players(second, teams=True)
+        if len(fallback) > len(names):
+            names = tuple(player.name for player in fallback)
+        if not names:
+            return
+        with self._races_lock:
+            if match_seq != self._match_seq:
+                record = self._load_stale_record(match_dir)
+                if record is not None and match_dir is not None and race_index < len(record.races):
+                    record.races[race_index].players = list(names)
+                    self._save_stale_record(match_dir, record)
+                return
+            old = self._races[race_index]
+            self._races[race_index] = dataclasses.replace(old, players=names)
+            if race_index == len(self._races) - 1 and self._pending_track is None:
+                self._preview_roster = roster
+            self._save_match_record()
+        logger.info("Race %d: read %d preview players", race_index + 1, len(names))
 
     def _handle_race_ending(self, frame: np.ndarray) -> None:
         if not self._finish_detector.is_active(frame):
@@ -602,6 +679,8 @@ class GameStateMachine:
             or (list(self._races[-1].players) if self._races else []))
         self._race_team_color_votes = {}
         self._race_overall_frames = 0
+        self._local_result_streak = 0
+        self._result_reader_mode = None
         self._seen_race_results = False
         self._colored_results_seen = False
         self._colored_result_absent_since = None
@@ -691,28 +770,53 @@ class GameStateMachine:
 
     def _handle_reading_results(self, frame: np.ndarray) -> None:
         elapsed = time.monotonic() - self._state_entered_at
+        # A late preview callback may fill the race roster mid-board. Keep
+        # using the collection method selected at the start of this board.
+        if self._result_reader_mode is None:
+            if load_api_key():
+                self._result_reader_mode = "gemini"
+            elif (self._match_settings is not None and self._match_settings.teams == "Two Teams"
+                  and self._is_twelve_player_preview() and self._race_result_model is not None
+                  and not self._race_result_model.disabled):
+                self._result_reader_mode = "local"
+            else:
+                self._result_reader_mode = "ocr"
+        local_only = self._result_reader_mode == "local"
 
         if elapsed > 30.0:
             logger.warning(
                 "Race results reading timed out after %.0fs", elapsed,
             )
-            self._finalise_race_placements()
+            self._finalise_race_placements(local_only=local_only)
             self._transition(self._state_after_race_results())
             return
 
-        if load_api_key():
-            self._handle_reading_results_gemini(frame)
+        if self._result_reader_mode != "ocr":
+            self._handle_reading_results_gemini(frame, local_only=local_only)
         else:
             self._handle_reading_results_ocr(frame)
 
-    def _handle_reading_results_gemini(self, frame: np.ndarray) -> None:
-        """Collect frames for Gemini; use lightweight bar + plus-cluster
-        check for state transitions instead of OCR."""
-        has_results = self._result_detector.has_race_results(frame)
+    def _is_twelve_player_preview(self) -> bool:
+        slots = self._preview_slots or self._preview_roster.visible_slot_count()
+        return slots == 12 if slots is not None else self.player_count == 12
+
+    def _handle_reading_results_gemini(self, frame: np.ndarray, *,
+                                       local_only: bool = False) -> None:
+        """Collect result frames using a lightweight bar and +points check."""
+        if local_only:
+            has_results = self._result_detector.has_colored_race_results(
+                frame, min_rows=3 if self._seen_race_results else 6,
+            )
+            if not self._seen_race_results:
+                self._local_result_streak = self._local_result_streak + 1 if has_results else 0
+                if self._local_result_streak < 2:
+                    return
+        else:
+            has_results = self._result_detector.has_race_results(frame)
 
         if has_results:
             from mktracker.detection.team_results import _bands
-            self._colored_results_seen |= len(_bands(frame)) >= 3
+            self._colored_results_seen |= local_only or len(_bands(frame)) >= 3
             self._colored_result_absent_since = None
             if self.debug_mode and not self._pre_results_dumped:
                 self._dump_pre_placement_buffer()
@@ -720,11 +824,15 @@ class GameStateMachine:
             self._seen_race_results = True
             self._result_frames.append(frame.copy())
             frame_num = len(self._result_frames)
-            self._save_race_frame(frame, len(self._races), f"placement_{frame_num:02d}")
+            if not local_only:
+                self._save_race_frame(frame, len(self._races), f"placement_{frame_num:02d}")
             logger.debug(
                 "Collected race result frame %d for Gemini", frame_num,
             )
         elif self._seen_race_results:
+            if (local_only and self._match_settings is not None
+                    and self._current_race >= self._match_settings.race_count):
+                self._remember_cumulative_board(frame)
             if self._colored_results_seen:
                 now = time.monotonic()
                 if self._colored_result_absent_since is None:
@@ -739,9 +847,9 @@ class GameStateMachine:
                 self._save_post_placement_frame(frame, self._post_results_count)
                 if self._post_results_count < _DEBUG_PLACEMENT_CONTEXT:
                     return  # keep sampling for the rest of the post-burst window
-            logger.info("Overall standings detected — sending %d frames to Gemini",
+            logger.info("Overall standings detected — reading %d buffered frames",
                         len(self._result_frames))
-            self._finalise_race_placements()
+            self._finalise_race_placements(local_only=local_only)
             self._transition(self._state_after_race_results())
         elif self.debug_mode:
             # Pre-placement window: keep a rolling buffer of the most recent
@@ -874,12 +982,82 @@ class GameStateMachine:
                             return
             self._handle_finalizing_match_gemini(frame)
         else:
+            teams = self._match_settings.teams if self._match_settings else "No Teams"
+            worker = self._race_result_model
+            if (teams == "Two Teams" and self._is_twelve_player_preview()
+                    and worker is not None and not worker.disabled):
+                roster = self._latest_final_roster(12)
+                self._handle_finalizing_match_model_async(frame, teams, roster, local_only=True)
+                if (self.state is GameState.FINALIZING_MATCH
+                        and self._match_banner_seen_at is None):
+                    self._remember_cumulative_board(frame)
+                    if self._cumulative_frames and time.monotonic() - self._state_entered_at >= 20:
+                        self._start_cumulative_read(roster)
+                return
             self._handle_finalizing_match_ocr(frame)
+
+    def _remember_cumulative_board(self, frame: np.ndarray) -> None:
+        now = time.monotonic()
+        if now - self._last_cumulative_sample < .2:
+            return
+        from mktracker.detection.team_results import _bands
+        if len(_bands(frame)) == 12:
+            self._cumulative_frames.append(frame.copy())
+            self._last_cumulative_sample = now
+
+    def _start_cumulative_read(self, roster: list[str]) -> None:
+        assert self._match_settings is not None
+        frames = list(self._cumulative_frames)
+        self._cumulative_frames.clear()
+        self._match_final_results = []
+        self._transition(GameState.WAITING_FOR_MATCH)
+        threading.Thread(
+            target=self._read_cumulative_standings,
+            args=(frames, roster, self._match_settings.race_count, self._match_seq,
+                  self._match_dir, self._last_local_results_job),
+            name="match-cumulative-results", daemon=True,
+        ).start()
+
+    def _read_cumulative_standings(
+        self, frames: list[np.ndarray], roster: list[str], race_count: int,
+        match_seq: int, match_dir: Path | None, race_job: threading.Thread | None,
+    ) -> None:
+        if race_job is not None:
+            race_job.join()
+        roster = self._completed_final_roster(12, roster, match_seq, match_dir)
+        reader = self._race_result_model
+        assert reader is not None
+        seen_scores = {}
+        seen_frames = set()
+        for frame in reversed(frames):
+            frame_id = hash(frame.tobytes())
+            if frame_id in seen_frames:
+                continue
+            seen_frames.add(frame_id)
+            with self._race_result_model_lock:
+                rows = read_cumulative_rows(frame, reader, race_count)
+            if not rows:
+                continue
+            scores = tuple((team, score) for team, _, _, score in rows)
+            if scores not in seen_scores:
+                seen_scores[scores] = rows, frame
+                continue
+            rows, evidence_frame = seen_scores[scores]
+            rows = reconcile_final_rows(rows, roster)
+            standings = local_final_standings(rows, "Two Teams", 12)
+            if standings is not None:
+                if match_dir is not None:
+                    cv2.imwrite(str(match_dir / "cumulative_results.png"), evidence_frame)
+                self._store_local_final_card(rows, standings, match_seq, match_dir)
+                logger.info("Final standings read from two settled cumulative scoreboards")
+                return
+        logger.info("The last cumulative scoreboard could not be verified")
 
     def _handle_finalizing_match_model_async(
         self, frame: np.ndarray, teams: str, roster: list[str],
+        *, local_only: bool = False,
     ) -> None:
-        """Capture a loaded 24p card, then read it off the capture thread."""
+        """Capture a loaded card, then read it off the capture thread."""
         if not self._match_result_detector._has_result_banner(frame, teams=teams):
             return
         if self._match_banner_seen_at is None:
@@ -897,19 +1075,28 @@ class GameStateMachine:
             target=self._read_keyed_final_card_model,
             args=(frame.copy(), teams, list(roster), self._match_seq,
                   self._match_dir),
+            kwargs={"local_only": True, "race_job": self._last_local_results_job}
+            if local_only else {},
             name="match-final-model-results", daemon=True,
         ).start()
 
     def _read_keyed_final_card_model(
         self, frame: np.ndarray, teams: str, roster: list[str],
         match_seq: int, match_dir: Path | None,
+        *, local_only: bool = False, race_job: threading.Thread | None = None,
     ) -> None:
         """Try a complete model card, falling back to the existing API."""
         reader = (self._dark_race_result_model if teams == "No Teams"
                   else self._race_result_model)
         lock = (self._dark_race_result_model_lock if teams == "No Teams"
                 else self._race_result_model_lock)
+        player_count = 12 if local_only else len(roster)
         try:
+            if race_job is not None:
+                # The official card can arrive while the final race worker is
+                # still reading names. Let the better roster finish first.
+                race_job.join()
+                roster = self._completed_final_roster(player_count, roster, match_seq, match_dir)
             assert reader is not None
             detector = MatchResultDetector(
                 dark_model=reader if teams == "No Teams" else None,
@@ -917,27 +1104,44 @@ class GameStateMachine:
             )
             with lock:
                 local = detector.detect(
-                    frame, teams=teams, player_count=len(roster),
+                    frame, teams=teams, player_count=player_count,
                     model_only=True,
                 )
             if local is not None and not reader.disabled:
                 rows = reconcile_final_rows(local.get("model_rows", []), roster)
-                if {name for _, _, name, _ in rows} == set(roster):
-                    standings = local_final_standings(rows, teams, len(roster))
+                if local_only or {name for _, _, name, _ in rows} == set(roster):
+                    standings = local_final_standings(rows, teams, player_count)
                     if standings is not None:
                         self._store_local_final_card(
                             rows, standings, match_seq, match_dir,
                         )
                         logger.info("Trained model resolved all %d final scores", len(rows))
                         return
-            logger.info("Trained final card incomplete; using Gemini fallback")
+            logger.info("Trained final card incomplete")
         except Exception:
-            logger.exception("Trained final-card read failed; using Gemini fallback")
+            logger.exception("Trained final-card read failed")
+        if local_only:
+            return
         request_match_results(
             frame,
             self._make_match_results_callback(match_seq, match_dir),
             log_dir=match_dir,
         )
+
+    def _completed_final_roster(
+        self, player_count: int, fallback: list[str], match_seq: int, match_dir: Path | None,
+    ) -> list[str]:
+        with self._races_lock:
+            if match_seq == self._match_seq:
+                return self._latest_final_roster(player_count) or fallback
+            record = self._load_stale_record(match_dir)
+            if record is not None and record.races:
+                races = [RaceInfo(
+                    race.track_name, tuple(race.players),
+                    tuple((row.place, row.name) for row in race.placements),
+                ) for race in record.races]
+                return self._latest_final_roster(player_count, races=races) or fallback
+        return fallback
 
     def _store_local_final_card(
         self, rows: list[tuple[int, int, str, int]],
@@ -967,9 +1171,21 @@ class GameStateMachine:
         self._save_match_table(match_dir, record)
         self._save_stale_record(match_dir, record)
 
-    def _latest_final_roster(self, player_count: int) -> list[str]:
-        """Use the latest complete race roster to check final-card names."""
-        for race in reversed(self._races):
+    def _latest_final_roster(self, player_count: int, *, races: list[RaceInfo] | None = None) -> list[str]:
+        """Corroborate the latest roster using repeated preview and result reads."""
+        from mktracker.detection.session_names import reconcile_names
+        from mktracker.video_timeline import VideoRace
+
+        races = self._races if races is None else races
+        observed = [VideoRace(
+            start=0., placements=[[rank, name] for rank, name in race.placements],
+            preview_players=list(race.players),
+        ) for race in races]
+        reconcile_names(observed)
+        for race, corroborated in zip(reversed(races), reversed(observed)):
+            names = [name for _, name in corroborated.placements]
+            if len(names) == player_count and len(set(names)) == player_count:
+                return names
             for names in ([name for _, name in race.placements], list(race.players)):
                 if len(names) == player_count and len(set(names)) == player_count:
                     return names
@@ -1110,7 +1326,7 @@ class GameStateMachine:
             return GameState.FINALIZING_MATCH
         return GameState.WAITING_FOR_TRACK_PICK
 
-    def _finalise_race_placements(self) -> None:
+    def _finalise_race_placements(self, *, local_only: bool = False) -> None:
         """Log and store accumulated race placements.
 
         Collected keyed frames go through the trained team reader in a
@@ -1129,7 +1345,7 @@ class GameStateMachine:
                 self._match_settings.teams if self._match_settings else None
             )
             player_count = self.player_count or 0
-            expected = (24 if teams_setting == "No Teams" else
+            expected = (12 if local_only else 24 if teams_setting == "No Teams" else
                         player_count if teams_setting in TEAM_COLOR_ORDER
                         and player_count in (12, 24) else 0)
             preview = self._preview_roster.names()
@@ -1137,17 +1353,21 @@ class GameStateMachine:
                       list(self._races[race_index].players)
                       if race_index >= 0 else [])
             reader = self._race_result_model
-            team_model_size = ((teams_setting == "Two Teams" and len(roster) == 12)
+            team_model_size = (local_only or (teams_setting == "Two Teams" and len(roster) == 12)
                                or (teams_setting in TEAM_COLOR_ORDER and
                                    len(roster) == 24))
             if (team_model_size and
                     reader is not None and not reader.disabled):
-                threading.Thread(
+                job = threading.Thread(
                     target=self._read_keyed_race_results_model,
                     args=(frames, race_index, self._match_seq,
                           self._match_dir, race_log_dir, roster, teams_setting),
+                    kwargs={"local_only": True} if local_only else {},
                     name=f"race-{race_num}-model-results", daemon=True,
-                ).start()
+                )
+                if local_only:
+                    self._last_local_results_job = job
+                job.start()
                 return
             dark_reader = self._dark_race_result_model
             if (teams_setting == "No Teams" and len(roster) == 24 and
@@ -1197,22 +1417,24 @@ class GameStateMachine:
         self, frames: list[np.ndarray], race_index: int, match_seq: int,
         match_dir: Path | None, log_dir: Path | None, roster: list[str],
         teams_setting: str = "Two Teams",
+        *, local_only: bool = False,
     ) -> None:
         """Read collected team frames without blocking Live View."""
         race_num = race_index + 1
         reader = self._race_result_model
+        votes = PlacementConsensus(roster)
+        color_votes: dict[int, collections.Counter[str]] = {}
+        player_count = 12 if local_only else len(roster)
         try:
             assert reader is not None
-            votes = PlacementConsensus(roster)
-            color_votes: dict[int, collections.Counter[str]] = {}
-            frame_budget = 20 if len(roster) == 24 else 12
+            frame_budget = 20 if player_count == 24 else 12
             stride = max(1, (len(frames) + frame_budget - 1) // frame_budget)
             selected = list(enumerate(frames))[::stride]
             if selected and selected[-1][0] != len(frames) - 1:
                 selected.append((len(frames) - 1, frames[-1]))
             resolved = None
             with self._race_result_model_lock:
-                if len(roster) == 24:
+                if player_count == 24:
                     from mktracker.detection.team_results import _bands
                     candidates = []
                     for frame_id, frame in selected:
@@ -1244,27 +1466,55 @@ class GameStateMachine:
                                 remaining[rank] = max(0, remaining[rank] - 1)
                     if any(remaining.values()):
                         ordered = []
+                elif local_only:
+                    from mktracker.detection.team_results import _bands
+                    ordered = [(frame_id, frame, None)
+                               for frame_id, frame in sorted(
+                                   selected, key=lambda item: len(_bands(item[1])), reverse=True)]
                 else:
                     ordered = [(frame_id, frame, None)
                                for frame_id, frame in selected]
+                full_reads = 0
+                missing = set(range(1, player_count + 1))
                 for frame_id, frame, grid in ordered:
+                    recover_missing = local_only and full_reads >= 4
                     if grid is None:
                         grid = self._result_detector.detect(
                             frame, teams=True, model_only=True,
-                            color_model=reader,
+                            color_model=reader, rank_only=recover_missing,
                         )
                         if not grid or grid.get("type") != "race":
                             continue
+                    if recover_missing:
+                        centers = {rank: center for rank, center in grid.get("row_centers", {}).items()
+                                   if rank in missing}
+                        if not centers:
+                            continue
+                        grid = {**grid, "row_centers": centers}
+                    else:
+                        full_reads += 1
                     result = reader.read(frame, grid)
+                    if local_only:
+                        result = {**result, "results": [(place, name) for place, name in result["results"]
+                                                        if 1 <= place <= player_count]}
                     votes.add(result, frame_id=frame_id)
                     for place, color in result.get("team_colors", {}).items():
                         if color in TEAM_COLOR_ORDER.get(teams_setting, ()):
                             color_votes.setdefault(int(place), collections.Counter())[color] += 1
-                    resolved = self._resolve_keyed_race_votes(
-                        votes, color_votes, roster, teams_setting)
+                    if local_only:
+                        if log_dir is not None:
+                            cv2.imwrite(str(log_dir / f"placement_{frame_id + 1:03d}.png"), frame)
+                        evidence = votes.evidence()
+                        missing = {rank for rank in range(1, player_count + 1)
+                                   if evidence.get(str(rank), {}).get("frames", 0) < 2}
+                        if not missing:
+                            break
+                    else:
+                        resolved = self._resolve_keyed_race_votes(
+                            votes, color_votes, roster, teams_setting)
                     if resolved is not None:
                         break
-                if resolved is None and len(roster) == 24 and ordered:
+                if resolved is None and player_count == 24 and ordered:
                     used_frames = {frame_id for frame_id, _, _ in ordered}
                     spare = [item for item in candidates if item[0] not in used_frames]
                     for _ in range(4):
@@ -1298,9 +1548,17 @@ class GameStateMachine:
                 logger.info("Race %d: trained model resolved all %d team placements",
                             race_num, len(placements))
                 return
-            logger.info("Race %d: trained result incomplete; using Gemini fallback", race_num)
+            if not local_only:
+                logger.info("Race %d: trained result incomplete; using Gemini fallback", race_num)
         except Exception:
-            logger.exception("Race %d: trained result read failed; using Gemini fallback", race_num)
+            logger.exception("Race %d: trained result read failed", race_num)
+        if local_only:
+            placements = [(place, name) for place, name in votes.placements()]
+            colors = {place: counts.most_common(1)[0][0] for place, counts in color_votes.items()}
+            structured = local_race_teams(placements, colors, teams_setting)
+            self._store_local_keyed_race_results(race_index, match_seq, match_dir, structured, placements)
+            logger.info("Race %d: local model read %d placements", race_num, len(placements))
+            return
         request_race_results(
             frames, race_num,
             self._make_results_callback(race_index, match_seq, match_dir),
@@ -1440,7 +1698,7 @@ class GameStateMachine:
 
     def _store_local_keyed_race_results(
         self, race_index: int, match_seq: int, match_dir: Path | None,
-        structured: dict, placements: list[tuple[int, str]],
+        structured: dict | None, placements: list[tuple[int, str]],
     ) -> None:
         with self._races_lock:
             if match_seq != self._match_seq:
