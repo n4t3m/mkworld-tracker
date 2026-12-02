@@ -9,6 +9,7 @@ import cv2
 import numpy as np
 
 from mktracker.frame_geometry import screen_reader
+from mktracker.detection.template_correlation import TemplateCorrelator
 
 
 @screen_reader
@@ -104,6 +105,14 @@ class HudPositionReader:
             self.edge_templates.append((int(path.stem.split("-")[0]),
                                         cv2.resize(edge, None, fx=.5, fy=.5,
                                                    interpolation=cv2.INTER_AREA)))
+        self._edge_ranks = []
+        candidates = []
+        for rank, template in self.edge_templates:
+            for scale in np.arange(.85, 1.151, .025):
+                self._edge_ranks.append(rank)
+                candidates.append(cv2.resize(template, None, fx=scale, fy=scale,
+                                             interpolation=cv2.INTER_AREA))
+        self._edge_correlator = TemplateCorrelator(candidates)
 
     @screen_reader
     def read(self, frame: np.ndarray) -> int | None:
@@ -135,18 +144,12 @@ class HudPositionReader:
         edges = cv2.resize(edges, None, fx=.5, fy=.5,
                            interpolation=cv2.INTER_AREA)
         scores = {}
-        for rank, template in self.edge_templates:
-            # The outline supplies evidence even when added top/bottom bars
-            # change the HUD's scale relative to the capture container.
-            for scale in np.arange(.85, 1.151, .025):
-                candidate = cv2.resize(template, None, fx=scale, fy=scale,
-                                       interpolation=cv2.INTER_AREA)
-                if (candidate.shape[0] > edges.shape[0]
-                        or candidate.shape[1] > edges.shape[1]):
-                    continue
-                score = cv2.minMaxLoc(cv2.matchTemplate(edges, candidate,
-                                                      cv2.TM_CCOEFF_NORMED))[1]
-                scores[rank] = max(score, scores.get(rank, 0))
+        # The outline supplies evidence even when added padding changes HUD
+        # scale. Search every original location and scale, sharing the image
+        # transform and normalization across all reference templates.
+        for rank, values in zip(self._edge_ranks, self._edge_correlator.scores(edges)):
+            score = cv2.minMaxLoc(values)[1]
+            scores[rank] = max(score, scores.get(rank, 0))
         ranked = sorted(scores, key=scores.get, reverse=True)
         if (not ranked or scores[ranked[0]] < .60 or
                 len(ranked) > 1 and scores[ranked[0]] - scores[ranked[1]] < .12):
