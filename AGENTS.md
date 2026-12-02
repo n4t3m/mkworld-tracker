@@ -112,8 +112,10 @@ uv run mktracker
 uv run mktracker "/path/to/gameplay.mp4"
 ```
 
-On Windows, `Start-Tracker.ps1` selects `.venv-app` if present, otherwise `.venv`,
-and sets the working directory. `.venv-app` is an existing local environment,
+On Windows, `Start-Tracker.cmd` selects `.venv-app` if its `pythonw.exe` is present,
+otherwise `.venv`, and sets the working directory. It forwards optional recording
+arguments and displays `uv sync --locked` setup instructions if neither environment
+is installed. `.venv-app` is an existing local environment,
 not a requirement; `uv sync --locked` creates `.venv` on a clean machine. Never
 copy virtual environments between computers. Windows has been exercised;
 macOS/Linux capture and OCR setup still need platform verification.

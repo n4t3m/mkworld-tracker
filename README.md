@@ -84,7 +84,7 @@ display their names without artwork until dedicated icons are available.
 - **Persistent match history**: Every match you play is saved automatically and viewable later in a Match History tab, with a per-race breakdown.
 - **Live match view**: Watch your in-progress match update live in the history tab as each race finishes.
 - **Gemini integration (optional)**: A free Gemini API key can be used to drastically improve the detected names throughout the program.
-- **Cross-platform support**: Works on Windows, macOS, and Linux with any USB capture card that delivers a 1920x1080 feed from your Switch.
+- **Platform support**: Windows has been tested. Launch instructions are included for macOS and Linux; capture and OCR setup still need verification on those platforms.
 
 ## Prerequisites
 
@@ -137,14 +137,47 @@ viewed, but neither mode has a tracking or analysis pipeline. The mode is
 locked during an active custom-room match; use Reset State to end that session
 before switching modes.
 
-This modified version has been tested on Windows. macOS has not yet been
-tested, including capture-card access and OCR setup.
+This modified version has been tested on Windows. macOS and Linux capture-card
+access and OCR setup still need platform verification.
 
-Dependencies are managed with [uv](https://docs.astral.sh/uv/).
+Dependencies are managed with [uv](https://docs.astral.sh/uv/). Install Python
+3.10 or newer, uv, and Tesseract as described above. From the repository root,
+install the application environment once on each computer:
 
-```bash
-uv sync
+```sh
+uv sync --locked
+```
+
+### Launching on Windows
+
+Double-click **Start-Tracker.cmd** to open the app. The launcher uses
+`.venv-app` when its Python is installed, otherwise `.venv`, and sets the
+working directory to the project folder. The app opens without a persistent
+console window. If neither environment exists, the launcher displays the setup
+command above. `.venv-app` is optional; `uv sync --locked` creates `.venv`.
+
+You can also run the launcher from PowerShell, with an optional recording:
+
+```powershell
+.\Start-Tracker.cmd
+.\Start-Tracker.cmd "C:\Videos\gameplay.mp4"
+```
+
+For terminal output when troubleshooting, run `uv run mktracker` from the
+repository root.
+
+### Launching on macOS and Linux
+
+Open a terminal in the repository root and run:
+
+```sh
 uv run mktracker
+```
+
+To open a recording directly, pass its absolute path, for example:
+
+```sh
+uv run mktracker "/path/to/gameplay.mp4"
 ```
 
 ### Recorded-video review
@@ -426,22 +459,5 @@ mid-race may have an unknown course and a start marked as needing review.
 Unknown course labels are left unresolved unless they match the course list or
 a confidently read console-prefixed preset label.
 
-You can also open a recording directly:
-
-```powershell
-uv run mktracker "C:\path\to\gameplay.mp4"
-```
-
-This workspace's installed environment is `.venv-app`. To run it directly on
-Windows:
-
-```powershell
-.\.venv-app\Scripts\python.exe -m mktracker.main "C:\path\to\gameplay.mp4"
-```
-
-Or use `Start-Tracker.ps1`, which selects the installed environment and sets the
-working directory so saved timelines are found consistently:
-
-```powershell
-.\Start-Tracker.ps1 "C:\path\to\gameplay.mp4"
-```
+For opening a recording from the command line or Windows launcher, see
+[Running](#running).
