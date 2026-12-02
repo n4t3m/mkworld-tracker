@@ -37,7 +37,146 @@ def test_file_capture_seeks_and_releases(video):
     assert not capture.is_open
 
 
-def test_playback_follows_elapsed_time_after_render_stall(video, tmp_path, monkeypatch):
+def test_clock_capture_reuses_same_frame_and_decodes_short_catchup(video):
+    capture = VideoCapture()
+    assert capture.open_file(str(video))
+    try:
+        frame = capture.read_frame_at(1)
+        index = capture.next_frame_index
+        assert capture.read_frame_at(1) is frame
+        assert capture.next_frame_index == index
+        later = capture.read_frame_at(2.1)
+        assert later.mean() > frame.mean() + 40
+        capture.seek(1)
+        assert capture.read_frame_at(1) is not frame
+    finally:
+        capture.close()
+
+
+def test_live_ocr_keeps_gui_responsive_and_drops_queued_frames(video, tmp_path, monkeypatch):
+    import threading
+    from unittest.mock import Mock
+    from PySide6.QtCore import QTimer
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(MainWindow, "_start_video_analysis", lambda self: None)
+    app = QApplication.instance() or QApplication([])
+    window = MainWindow(initial_video=str(video))
+    window._live_timer.stop()
+    entered = threading.Event()
+    release = threading.Event()
+    calls = []
+
+    def slow_ocr(frame):
+        calls.append(int(frame[0, 0, 0]))
+        entered.set()
+        assert release.wait(5)
+
+    monkeypatch.setattr(window._state_machine, "update", slow_ocr)
+    window._live_capture = Mock()
+    window._live_capture.read_frame.return_value = np.zeros((180, 320, 3), np.uint8)
+    heartbeats = []
+    timer = QTimer()
+    timer.timeout.connect(lambda: heartbeats.append(True))
+    timer.start(10)
+    try:
+        for _ in range(100):
+            QTest.qWait(10)
+            window._frame_count = 14
+            window._update_live_frame()
+            if entered.is_set():
+                break
+        assert entered.is_set()
+        for _ in range(60):
+            window._update_live_frame()
+        QTest.qWait(150)
+        assert len(heartbeats) >= 3
+        assert calls == [0]
+        release.set()
+        for _ in range(100):
+            QTest.qWait(10)
+            window._poll_live_tracking()
+            if not window._live_runner._pending:
+                break
+        assert calls == [0]
+    finally:
+        release.set()
+        timer.stop()
+        window.close()
+
+
+def test_manual_rules_override_a_late_ocr_result(video, tmp_path, monkeypatch):
+    import threading
+    from unittest.mock import Mock
+    from mktracker.detection.match_settings import MatchSettings
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(MainWindow, "_start_video_analysis", lambda self: None)
+    app = QApplication.instance() or QApplication([])
+    window = MainWindow(initial_video=str(video))
+    window._live_timer.stop()
+    entered = threading.Event()
+    release = threading.Event()
+
+    def late_rules(_frame):
+        entered.set()
+        assert release.wait(3)
+        window._state_machine.match_settings = MatchSettings(
+            "150cc", "Two Teams", "Normal", "No COM", 12, "10 seconds")
+
+    monkeypatch.setattr(window._state_machine, "update", late_rules)
+    window._live_capture = Mock()
+    window._live_capture.read_frame.return_value = np.zeros((180, 320, 3), np.uint8)
+    try:
+        for _ in range(100):
+            QTest.qWait(10)
+            window._frame_count = 14
+            window._update_live_frame()
+            if entered.is_set():
+                break
+        assert entered.is_set()
+        window._race_count_spin.setValue(6)
+        release.set()
+        for _ in range(100):
+            QTest.qWait(10)
+            window._poll_live_tracking()
+            if not window._live_runner._pending:
+                break
+        assert window._state_machine.match_settings.race_count == 6
+        assert window._settings_status.text() == "Manual"
+    finally:
+        release.set()
+        window.close()
+
+
+def test_live_detection_uses_elapsed_time_when_few_frames_arrive(video, tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(MainWindow, "_start_video_analysis", lambda self: None)
+    app = QApplication.instance() or QApplication([])
+    window = MainWindow(initial_video=str(video))
+    window._live_timer.stop()
+    now = [10.]
+    monkeypatch.setattr("mktracker.ui.main_window.time", SimpleNamespace(monotonic=lambda: now[0]))
+    monkeypatch.setattr(window._live_reader, "read_frame",
+                        lambda _capture: np.zeros((180, 320, 3), np.uint8))
+    submit = Mock(return_value=True)
+    monkeypatch.setattr(window._live_runner, "submit_frame", submit)
+    try:
+        window._update_live_frame()
+        now[0] += .2
+        window._update_live_frame()
+        now[0] += .4
+        window._update_live_frame()
+        assert window._frame_count == 3
+        assert submit.call_count == 2
+    finally:
+        window.close()
+
+
+def test_playback_follows_elapsed_time_after_render_stall(video, tmp_path, monkeypatch, wait_for_review_frame):
     monkeypatch.chdir(tmp_path)
     monkeypatch.setattr(MainWindow, "_start_video_analysis", lambda self: None)
     app = QApplication.instance() or QApplication([])
@@ -49,6 +188,7 @@ def test_playback_follows_elapsed_time_after_render_stall(video, tmp_path, monke
         # Simulate a blocked/slow UI: only one render callback in 1.8 seconds.
         now[0] += 1.8
         window._update_frame()
+        wait_for_review_frame(window, 1.8)
         assert window._capture.position == pytest.approx(1.8, abs=.11)
         window._toggle_playback()
         paused_position = window._capture.position
@@ -58,9 +198,176 @@ def test_playback_follows_elapsed_time_after_render_stall(video, tmp_path, monke
         window._toggle_playback()
         now[0] += .4
         window._update_frame()
+        wait_for_review_frame(window, paused_position + .4)
         assert window._capture.position == pytest.approx(paused_position + .4, abs=.11)
     finally:
         window.close()
+
+
+def test_pending_hud_cannot_overwrite_a_seek_or_mode_change(video, tmp_path, monkeypatch):
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+    from mktracker.review_playback import ReviewPlaybackRunner
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(MainWindow, "_start_video_analysis", lambda self: None)
+    app = QApplication.instance() or QApplication([])
+    window = MainWindow(initial_video=str(video))
+    window._timer.stop()
+    now = [100.]
+    monkeypatch.setattr("mktracker.ui.main_window.time.monotonic", lambda: now[0])
+    entered = threading.Event()
+    release = threading.Event()
+
+    def delayed_hud(frame):
+        entered.set()
+        assert release.wait(3)
+        return 7, 10, (1, 3), "mushroom", None
+
+    window._review_runner.close()
+    window._review_runner = ReviewPlaybackRunner(
+        executor=ThreadPoolExecutor(max_workers=4), read=delayed_hud)
+    try:
+        window._toggle_playback()
+        now[0] += .4
+        window._update_frame()
+        assert entered.wait(1)
+        # The pending frame must not change the displayed image or labels.
+        assert window._last_frame.mean() < 10
+        window._seek_video(2)
+        assert 110 < window._last_frame.mean() < 135
+        assert window._review_position.text() == "Race position: —"
+        release.set()
+        for _, _, _, future in window._review_runner._pending:
+            future.result(timeout=1)
+        window._update_frame()
+        assert 110 < window._last_frame.mean() < 135
+        assert window._review_seconds == pytest.approx(2, abs=.11)
+        assert window._review_position.text() == "Race position: —"
+
+        now[0] += .2
+        window._update_frame()
+        for _, _, _, future in window._review_runner._pending:
+            future.result(timeout=1)
+        window._review_mode_combo.setCurrentText("Time Trial")
+        window._review_mode_combo.setCurrentText("Custom Room")
+        window._update_frame()
+        assert 110 < window._last_frame.mean() < 135
+        assert window._review_position.text() == "Race position: —"
+    finally:
+        release.set()
+        window.close()
+
+
+def test_failed_background_hud_stops_playback_and_allows_retry(video, tmp_path, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    from mktracker.review_playback import ReviewPlaybackRunner
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(MainWindow, "_start_video_analysis", lambda self: None)
+    app = QApplication.instance() or QApplication([])
+    window = MainWindow(initial_video=str(video))
+    window._timer.stop()
+    now = [100.]
+    monkeypatch.setattr("mktracker.ui.main_window.time.monotonic", lambda: now[0])
+
+    def failed_read(frame):
+        raise RuntimeError("injected HUD process failure")
+
+    window._review_runner.close()
+    failed_runner = ReviewPlaybackRunner(executor=ThreadPoolExecutor(max_workers=4), read=failed_read)
+    window._review_runner = failed_runner
+    try:
+        displayed = window._last_frame
+        window._toggle_playback()
+        now[0] += .4
+        window._update_frame()
+        with pytest.raises(RuntimeError, match="injected HUD process failure"):
+            failed_runner._pending[0][3].result(timeout=1)
+        window._update_frame()
+        assert window._paused
+        assert window._play_btn.text() == "Play"
+        assert window._last_frame is displayed
+        assert window._review_runner is not failed_runner
+        assert "Press Play to retry" in window.statusBar().currentMessage()
+    finally:
+        window.close()
+
+
+@pytest.mark.parametrize("action", ["refresh", "open", "close"])
+def test_analysis_cancellation_does_not_block_qt(video, tmp_path, monkeypatch, action):
+    import threading
+    import time
+    from PySide6.QtCore import QEventLoop, QTimer
+    from mktracker.ui.main_window import _VideoAnalysisThread
+
+    monkeypatch.chdir(tmp_path)
+    entered = threading.Event()
+    release = threading.Event()
+    calls = []
+
+    def run(thread):
+        calls.append((thread.source, thread.names_only))
+        if len(calls) == 1:
+            entered.set()
+            assert release.wait(5)
+            stale = VideoTimeline(source=str(video.resolve()), duration=4)
+            stale.analyzed_until = 999
+            thread.progress.emit(stale)
+
+    monkeypatch.setattr(_VideoAnalysisThread, "run", run)
+    app = QApplication.instance() or QApplication([])
+    window = MainWindow(initial_video=str(video))
+    window.show()
+    heartbeat = QTimer()
+    beats = []
+    heartbeat.timeout.connect(lambda: beats.append(True))
+    heartbeat.start(10)
+    try:
+        assert entered.wait(1)
+        old = window._analysis_thread
+        before = time.perf_counter()
+        if action == "refresh":
+            old.scan_only = True
+            window._start_video_analysis(names_only=True)
+        elif action == "open":
+            assert window.open_video(str(video))
+            assert window._review_mode_combo.isEnabled()
+        else:
+            window.close()
+        assert time.perf_counter() - before < .25
+        assert old.isInterruptionRequested()
+        assert window._analysis_thread is None
+        loop = QEventLoop()
+        QTimer.singleShot(120, loop.quit)
+        loop.exec()
+        assert len(beats) >= 5
+        assert len(calls) == 1
+        release.set()
+        deadline = QTimer()
+        deadline.setSingleShot(True)
+        deadline.timeout.connect(loop.quit)
+        deadline.start(3000)
+        poll = QTimer()
+        poll.timeout.connect(lambda: loop.quit() if not window._retired_analysis_threads
+                             and (action == "close" or len(calls) == 2) else None)
+        poll.start(10)
+        loop.exec()
+        deadline.stop()
+        poll.stop()
+        assert not window._retired_analysis_threads
+        assert window._timeline.analyzed_until != 999
+        if action == "refresh":
+            assert calls[-1] == (str(video), True)
+        elif action == "open":
+            assert len(calls) == 2
+        else:
+            assert not window.isVisible()
+    finally:
+        release.set()
+        heartbeat.stop()
+        window.close()
+        app.processEvents()
 
 
 def test_three_second_buttons_seek_and_keep_playback_state(video, tmp_path, monkeypatch):
@@ -215,7 +522,7 @@ def test_timeline_groups_races_laps_and_hits_without_item_entries(video, tmp_pat
         window.close()
 
 
-def test_review_follows_playback_without_overriding_manual_timeline_use(video, tmp_path, monkeypatch):
+def test_review_follows_playback_without_overriding_manual_timeline_use(video, tmp_path, monkeypatch, wait_for_review_frame):
     monkeypatch.chdir(tmp_path)
     monkeypatch.setattr(MainWindow, "_start_video_analysis", lambda self: None)
     app = QApplication.instance() or QApplication([])
@@ -245,6 +552,15 @@ def test_review_follows_playback_without_overriding_manual_timeline_use(video, t
         window._seek_video(2.7)
         assert window._timeline_list.currentItem() is first
         assert "Race 1" in window._names_group.title()
+        # An explicit seek should show the new race even if automatic
+        # following was suspended by the previous timeline click.
+        window._seek_slider.setValue(2700)
+        window._seek_from_slider()
+        assert "Fall off track" in window._timeline_list.currentItem().text()
+        assert "Race 2" in window._names_group.title()
+        window._seek_relative(-2.4)
+        assert window._timeline_list.currentItem() is first
+        assert "Race 1" in window._names_group.title()
         window._review_follow_suspended_until = 0
         window.eventFilter(window._names_list.viewport(), QEvent(QEvent.Type.Wheel))
         window._seek_video(2.7)
@@ -261,9 +577,11 @@ def test_review_follows_playback_without_overriding_manual_timeline_use(video, t
         window._toggle_playback()
         now[0] += 1.1
         window._update_frame()
+        wait_for_review_frame(window, 1.1)
         assert "Player hit" in window._timeline_list.currentItem().text()
         now[0] += 1.1
         window._update_frame()
+        wait_for_review_frame(window, 2.2)
         assert "Race 2" in window._timeline_list.currentItem().text()
         assert "Race 2" in window._names_group.title()
     finally:
@@ -464,6 +782,25 @@ def test_cached_quarter_frame_fills_one_scrolling_24p_rank():
     assert reader.calls == 1
 
 
+def test_interleaved_sample_fills_a_twelve_player_name_gap():
+    from collections import deque
+    from types import SimpleNamespace
+
+    from mktracker.detection.name_consensus import PlacementConsensus
+    from mktracker.video_analysis import _fill_colored_scroll_gaps
+
+    votes = PlacementConsensus()
+    votes.add({"results": [(rank, f"Player {rank}") for rank in range(1, 13) if rank != 3]})
+    frame = np.zeros((8, 8, 3), dtype=np.uint8)
+    grid = {"type": "race", "row_centers": {3: 4}, "name_crop_x": (.68, .89)}
+    detector = SimpleNamespace(detect=lambda *_args, **_kwargs: grid)
+    reader = SimpleNamespace(read=lambda *_args: {"type": "race", "results": [(3, "TC JDC")]})
+
+    assert _fill_colored_scroll_gaps(votes, deque([(1, frame)]), detector, reader)
+    assert dict(votes.placements())[3] == "TC JDC"
+    assert len(votes.placements()) == 12
+
+
 def test_dark_quarter_frame_recovers_tail_before_recording_cuts_away():
     from collections import deque
     from pathlib import Path
@@ -525,6 +862,53 @@ def test_analysis_sequences_two_races_without_duplicate_finishes(video, tmp_path
     assert [(r.track, r.start, r.finish) for r in timeline.races] == [
         ("Acorn Heights", 2, 10), ("Peach Stadium", 60, 80)]
     assert VideoTimeline.load(str(video), 100) == timeline
+
+
+@pytest.mark.parametrize("left", [.65, .68, .80])
+def test_analysis_waits_for_scrolling_tail_after_repeated_twelve_rows(video, tmp_path, monkeypatch, left):
+    """The first twelve supported names must not hide the rest of a 24p board."""
+    import mktracker.video_analysis as analysis
+    monkeypatch.chdir(tmp_path)
+
+    class Frames:
+        index = -1
+        def isOpened(self): return True
+        def get(self, prop): return 2 if prop == cv2.CAP_PROP_FPS else 24
+        def grab(self):
+            self.index += 1
+            return self.index < 24
+        def retrieve(self):
+            return True, np.full((18, 32, 3), int(self.index >= 12), np.uint8)
+        def release(self): pass
+
+    class Reader:
+        disabled = False
+        @staticmethod
+        def available(): return True
+        @staticmethod
+        def color_available(): return True
+        def __init__(self, **kwargs): pass
+        def read(self, frame, result): return result
+        def close(self): pass
+
+    def detect(_self, frame, **kwargs):
+        ranks = range(13, 25) if frame[0, 0, 0] else range(1, 13)
+        return {"type": "race", "results": [(rank, f"Player{rank:02d}") for rank in ranks],
+                "row_centers": {rank: rank * 30 for rank in ranks},
+                "name_crop_x": (left, left + .15),
+                "confidences": {rank: 99 for rank in ranks}}
+
+    monkeypatch.setattr(analysis.cv2, "VideoCapture", lambda _: Frames())
+    monkeypatch.setattr(analysis, "NameModelReader", Reader)
+    monkeypatch.setattr(analysis.TrackSelectDetector, "has_player_panel", lambda _: False)
+    monkeypatch.setattr(analysis, "read_race_start_card_model", lambda *_: None)
+    monkeypatch.setattr(analysis.RaceFinishDetector, "is_active", lambda *_: False)
+    monkeypatch.setattr(analysis, "has_race_point_differentials", lambda _: True)
+    monkeypatch.setattr(analysis.RaceResultDetector, "detect", detect)
+    monkeypatch.setattr(analysis, "_fill_colored_scroll_gaps", lambda *_: False)
+    timeline = analysis.analyze_video(str(video))
+    assert timeline.complete
+    assert timeline.races[0].placements == [[rank, f"Player{rank:02d}"] for rank in range(1, 25)]
 
 
 def test_analysis_starts_next_race_from_trained_countdown_course_card(
@@ -694,6 +1078,11 @@ def test_live_and_review_tabs_keep_independent_sources_and_modes(video, tmp_path
         window._live_capture = live
         window._sources = [{"index": 2, "label": "Test capture"}]
         window._on_source_changed(0)
+        for _ in range(100):
+            QTest.qWait(10)
+            window._update_live_frame()
+            if window._live_last_frame is not None:
+                break
         live.open.assert_called_once_with(2)
         window._update_live_frame()
         assert window._capture.position == position
@@ -823,69 +1212,3 @@ def test_review_displays_frame_agreement_and_uncertainty(video, tmp_path, monkey
         assert loaded.races[0].placement_evidence["1"]["frames"] == 5
     finally:
         window.close()
-
-
-def test_interleaved_sample_fills_a_twelve_player_name_gap():
-    from collections import deque
-    from types import SimpleNamespace
-
-    from mktracker.detection.name_consensus import PlacementConsensus
-    from mktracker.video_analysis import _fill_colored_scroll_gaps
-
-    votes = PlacementConsensus()
-    votes.add({"results": [(rank, f"Player {rank}") for rank in range(1, 13) if rank != 3]})
-    frame = np.zeros((8, 8, 3), dtype=np.uint8)
-    grid = {"type": "race", "row_centers": {3: 4}, "name_crop_x": (.68, .89)}
-    detector = SimpleNamespace(detect=lambda *_args, **_kwargs: grid)
-    reader = SimpleNamespace(read=lambda *_args: {"type": "race", "results": [(3, "TC JDC")]})
-
-    assert _fill_colored_scroll_gaps(votes, deque([(1, frame)]), detector, reader)
-    assert dict(votes.placements())[3] == "TC JDC"
-    assert len(votes.placements()) == 12
-
-
-@pytest.mark.parametrize("left", [.65, .68, .80])
-def test_analysis_waits_for_scrolling_tail_after_repeated_twelve_rows(video, tmp_path, monkeypatch, left):
-    """The first twelve supported names must not hide the rest of a 24p board."""
-    import mktracker.video_analysis as analysis
-    monkeypatch.chdir(tmp_path)
-
-    class Frames:
-        index = -1
-        def isOpened(self): return True
-        def get(self, prop): return 2 if prop == cv2.CAP_PROP_FPS else 24
-        def grab(self):
-            self.index += 1
-            return self.index < 24
-        def retrieve(self):
-            return True, np.full((18, 32, 3), int(self.index >= 12), np.uint8)
-        def release(self): pass
-
-    class Reader:
-        disabled = False
-        @staticmethod
-        def available(): return True
-        @staticmethod
-        def color_available(): return True
-        def __init__(self, **kwargs): pass
-        def read(self, frame, result): return result
-        def close(self): pass
-
-    def detect(_self, frame, **kwargs):
-        ranks = range(13, 25) if frame[0, 0, 0] else range(1, 13)
-        return {"type": "race", "results": [(rank, f"Player{rank:02d}") for rank in ranks],
-                "row_centers": {rank: rank * 30 for rank in ranks},
-                "name_crop_x": (left, left + .15),
-                "confidences": {rank: 99 for rank in ranks}}
-
-    monkeypatch.setattr(analysis.cv2, "VideoCapture", lambda _: Frames())
-    monkeypatch.setattr(analysis, "NameModelReader", Reader)
-    monkeypatch.setattr(analysis.TrackSelectDetector, "has_player_panel", lambda _: False)
-    monkeypatch.setattr(analysis, "read_race_start_card_model", lambda *_: None)
-    monkeypatch.setattr(analysis.RaceFinishDetector, "is_active", lambda *_: False)
-    monkeypatch.setattr(analysis, "has_race_point_differentials", lambda _: True)
-    monkeypatch.setattr(analysis.RaceResultDetector, "detect", detect)
-    monkeypatch.setattr(analysis, "_fill_colored_scroll_gaps", lambda *_: False)
-    timeline = analysis.analyze_video(str(video))
-    assert timeline.complete
-    assert timeline.races[0].placements == [[rank, f"Player{rank:02d}"] for rank in range(1, 25)]

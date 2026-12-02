@@ -36,6 +36,9 @@ from PySide6.QtWidgets import (
 )
 
 from mktracker.capture.video_source import VideoCapture, enumerate_sources
+from mktracker.capture.live_reader import LiveFrameReader
+from mktracker.review_playback import ReviewPlaybackRunner
+from mktracker.live_tracking import LiveTrackingRunner
 from mktracker.debug_config import load_debug_mode, save_debug_mode
 from mktracker.detection.match_settings import MatchSettings
 from mktracker.detection.hud_position import HudPositionReader
@@ -234,17 +237,31 @@ class MainWindow(QMainWindow):
 
         self._capture = VideoCapture()
         self._live_capture = VideoCapture()
+        self._live_reader = LiveFrameReader()
+        self._live_open_future = None
+        self._live_open_label = ""
         self._live_last_frame: np.ndarray | None = None
         self._sources: list[dict] = []
         self._sources_loaded = False
 
         self._state_machine = GameStateMachine()
+        self._live_runner = LiveTrackingRunner(self._state_machine)
+        self._seen_live_settings = None
+        self._manual_live_settings = None
+        self._manual_start_future = None
         self._frame_count = 0
+        self._last_live_detection_at = float("-inf")
         self._last_frame: np.ndarray | None = None
         self._paused = False
         self._playback_clock: tuple[float, float] | None = None
+        self._review_runner = ReviewPlaybackRunner()
+        self._review_display_seconds: float | None = None
+        self._last_review_decode_tick = -1
         self._timeline: VideoTimeline | None = None
         self._analysis_thread: _VideoAnalysisThread | None = None
+        self._retired_analysis_threads: list[_VideoAnalysisThread] = []
+        self._queued_analysis = None
+        self._closing = False
         self._selected_video_race = 0
         self._review_follow_suspended_until = 0.0
         self._timeline_follow_times: list[float] = []
@@ -550,11 +567,33 @@ class MainWindow(QMainWindow):
             self.open_video(path)
 
     def _stop_video_analysis(self) -> None:
+        self._queued_analysis = None
         if self._analysis_thread and self._analysis_thread.isRunning():
-            self._analysis_thread.requestInterruption()
-            self._analysis_thread.wait()
+            thread = self._analysis_thread
+            # Keep a reference until QThread has finished. Its signals are
+            # ignored by the existing sender guards after detaching it.
+            self._retired_analysis_threads.append(thread)
+            thread.requestInterruption()
+        self._analysis_thread = None
+        self._review_mode_combo.setEnabled(True)
+
+    def _on_retired_analysis_finished(self) -> None:
+        thread = self.sender()
+        if thread not in self._retired_analysis_threads:
+            return
+        self._retired_analysis_threads.remove(thread)
+        thread.deleteLater()
+        if self._closing:
+            self.close()
+        elif not self._retired_analysis_threads and self._queued_analysis is not None:
+            source, names_only, scan_only = self._queued_analysis
+            self._queued_analysis = None
+            if source == self._capture.file_path:
+                self._start_video_analysis(names_only=names_only, scan_only=scan_only)
 
     def open_video(self, path: str) -> bool:
+        self._review_runner.invalidate()
+        self._review_display_seconds = None
         self._stop_video_analysis()
         self._review_position.setText("Race position: —")
         self._review_coins.setText("Coins: —")
@@ -586,7 +625,9 @@ class MainWindow(QMainWindow):
         # Full-resolution HUD matching can exceed a 60 fps frame budget.
         # The wall clock still selects the source frame, so a steady 30 fps
         # preview preserves playback speed without saturating the UI thread.
-        self._timer.setInterval(max(1, round(1000 / min(self._capture.fps, 30))))
+        # Publish completed HUD jobs promptly; decoding is separately limited
+        # to 30 fps below so this polling interval cannot saturate playback.
+        self._timer.setInterval(10)
         self._set_playback_enabled(True)
         self._playback_clock = None
         self._paused = False
@@ -605,23 +646,27 @@ class MainWindow(QMainWindow):
 
     def _toggle_playback(self) -> None:
         if self._capture.file_path:
-            if self._capture.position >= self._capture.duration - 1 / self._capture.fps:
+            if self._review_seconds >= self._capture.duration - 1 / self._capture.fps:
                 self._capture.seek(0)
+                self._review_display_seconds = 0.
             self._paused = not self._paused
-            self._playback_clock = None if self._paused else (time.monotonic(), self._capture.position)
+            self._review_runner.invalidate()
+            self._playback_clock = None if self._paused else (time.monotonic(), self._review_seconds)
             self._play_btn.setText("Play" if self._paused else "Pause")
 
     def _seek_from_slider(self) -> None:
-        self._seek_video(self._seek_slider.value() / 1000)
+        self._seek_video(self._seek_slider.value() / 1000, follow_timeline=True)
 
     def _seek_relative(self, seconds: float) -> None:
         if not self._capture.file_path:
             return
         last_frame = max(0., self._capture.duration - 1 / self._capture.fps)
-        target = max(0., min(self._capture.position + seconds, last_frame))
-        self._seek_video(target)
+        target = max(0., min(self._review_seconds + seconds, last_frame))
+        self._seek_video(target, follow_timeline=True)
 
-    def _seek_video(self, seconds: float) -> None:
+    def _seek_video(self, seconds: float, *, follow_timeline: bool = False) -> None:
+        self._review_runner.invalidate()
+        self._last_review_decode_tick = -1
         self._capture.seek(seconds)
         self._playback_clock = None
         was_paused = self._paused
@@ -629,23 +674,30 @@ class MainWindow(QMainWindow):
         self._update_frame()
         self._paused = was_paused
         if not was_paused:
-            self._playback_clock = (time.monotonic(), self._capture.position)
+            self._playback_clock = (time.monotonic(), self._review_seconds)
+        if follow_timeline:
+            self._follow_review_timeline(explicit_seek=True)
 
     def _start_video_analysis(self, *, names_only: bool = False, scan_only: bool = False) -> None:
-        if not self._capture.file_path or self._review_mode_combo.currentText() != "Custom Room":
+        if (self._closing or not self._capture.file_path
+                or self._review_mode_combo.currentText() != "Custom Room"):
             return
         if self._analysis_thread and self._analysis_thread.isRunning():
             if names_only and self._analysis_thread.scan_only:
-                self._analysis_thread.requestInterruption()
-                self._analysis_thread.wait()
+                self._stop_video_analysis()
             else:
                 return
+        if self._retired_analysis_threads:
+            self._queued_analysis = (self._capture.file_path, names_only, scan_only)
+            self._analysis_status.setText("Finishing the previous analysis before starting the new request…")
+            return
         self._analysis_thread = _VideoAnalysisThread(self._capture.file_path,
                                                      names_only=names_only, scan_only=scan_only)
         self._analysis_thread.progress.connect(self._on_video_progress)
         self._analysis_thread.failed.connect(self._on_video_analysis_failed)
         self._analysis_thread.name_progress.connect(self._on_name_progress)
         self._analysis_thread.finished.connect(self._on_video_analysis_finished)
+        self._analysis_thread.finished.connect(self._on_retired_analysis_finished)
         self._analysis_thread.start()
         self._analysis_progress.setRange(0, 1000)
         self._analysis_progress.setValue(0)
@@ -856,17 +908,23 @@ class MainWindow(QMainWindow):
             seconds = max(0, seconds - .5)
         self._seek_video(seconds)
 
-    def _follow_review_timeline(self) -> None:
+    def _follow_review_timeline(self, *, explicit_seek: bool = False) -> None:
         if (not self._timeline_follow_times or not self._timeline
-                or self._review_mode_combo.currentText() != "Custom Room"
-                or time.monotonic() < self._review_follow_suspended_until
+                or self._review_mode_combo.currentText() != "Custom Room"):
+            return
+        if not explicit_seek and (
+                time.monotonic() < self._review_follow_suspended_until
                 or self._timeline_list.viewport().underMouse()
                 or self._timeline_list.verticalScrollBar().isSliderDown()
                 or self._names_list.viewport().underMouse()
                 or self._names_list.verticalScrollBar().isSliderDown()):
             return
-        index = bisect_right(self._timeline_follow_times, self._capture.position) - 1
+        index = bisect_right(self._timeline_follow_times, self._review_seconds) - 1
         if index < 0:
+            if explicit_seek:
+                self._timeline_list.setCurrentRow(-1)
+                self._selected_video_race = -1
+                self._show_video_names(-1)
             return
         item = self._timeline_list.item(self._timeline_follow_rows[index])
         if item is None:
@@ -891,6 +949,7 @@ class MainWindow(QMainWindow):
         self._update_state_label()
 
     def _on_review_mode_changed(self, _text: str = "") -> None:
+        self._review_runner.invalidate()
         analyzing = self._analysis_thread is not None and self._analysis_thread.isRunning()
         custom_room = self._review_mode_combo.currentText() == "Custom Room"
         self._update_review_position(self._last_frame)
@@ -1214,7 +1273,7 @@ class MainWindow(QMainWindow):
 
     def _on_debug_mode_toggled(self, checked: bool) -> None:
         save_debug_mode(checked)
-        self._state_machine.debug_mode = checked
+        self._live_runner.command(setattr, self._state_machine, "debug_mode", checked)
         self.statusBar().showMessage(
             f"Debug mode {'enabled' if checked else 'disabled'}", 2000,
         )
@@ -1372,7 +1431,9 @@ class MainWindow(QMainWindow):
             widget.blockSignals(False)
 
     def _push_settings_to_state_machine(self) -> None:
-        self._state_machine.match_settings = self._settings_from_ui()
+        settings = self._settings_from_ui()
+        self._manual_live_settings = settings
+        self._live_runner.command(setattr, self._state_machine, "match_settings", settings)
 
     def _on_settings_changed(self) -> None:
         """Called when the user edits any setting widget."""
@@ -1426,37 +1487,53 @@ class MainWindow(QMainWindow):
         if combo_index < 0 or combo_index >= len(self._sources):
             return
         index = self._sources[combo_index]["index"]
-        self._state_machine.reset()
+        self._last_live_detection_at = float("-inf")
+        self._live_runner.command(self._state_machine.reset)
         self._push_settings_to_state_machine()
-        ok = self._live_capture.open(index)
+        self._live_open_label = self._sources[combo_index]["label"]
+        self._live_open_future = self._live_reader.open(self._live_capture, index)
         self._on_mode_changed()
-        if ok:
-            self.statusBar().showMessage(
-                f"Opened {self._sources[combo_index]['label']}"
-            )
-        else:
-            self.statusBar().showMessage(
-                f"Failed to open {self._sources[combo_index]['label']}"
-            )
+        self.statusBar().showMessage(f"Opening {self._live_open_label}…")
 
     # ------------------------------------------------------------------
     # Frame update loop
     # ------------------------------------------------------------------
 
+    @property
+    def _review_seconds(self) -> float:
+        return self._capture.position if self._review_display_seconds is None else self._review_display_seconds
+
     def _update_frame(self) -> None:
         if not self._capture.file_path or self._paused:
             return
+        background_hud = (self._playback_clock is not None
+                          and self._review_mode_combo.currentText() == "Custom Room")
+        if background_hud:
+            try:
+                completed = self._review_runner.poll()
+                if completed is not None:
+                    self._show_review_frame(*completed)
+            except Exception:
+                self._review_playback_failed()
+                return
+            if not self._review_runner.available:
+                return
         if self._capture.file_path and self._playback_clock is not None:
             started_at, started_position = self._playback_clock
             target = started_position + time.monotonic() - started_at
             if target >= self._capture.duration:
+                self._review_runner.invalidate()
                 self._paused = True
                 self._playback_clock = None
                 self._play_btn.setText("Play")
                 return
+            decode_tick = int(target * min(self._capture.fps, 30))
+            if decode_tick == self._last_review_decode_tick:
+                return
             if int(target * self._capture.fps) < self._capture.next_frame_index:
                 return
             frame = self._capture.read_frame_at(target)
+            self._last_review_decode_tick = decode_tick
         else:
             frame = self._capture.read_frame()
         if frame is None:
@@ -1465,13 +1542,35 @@ class MainWindow(QMainWindow):
                 self._play_btn.setText("Play")
             return
 
+        if background_hud:
+            try:
+                self._review_runner.submit(frame, self._capture.position)
+            except Exception:
+                self._review_playback_failed()
+        else:
+            self._show_review_frame(frame, self._capture.position)
+
+    def _review_playback_failed(self) -> None:
+        logger.exception("Video Review HUD read failed")
+        self._paused = True
+        self._playback_clock = None
+        self._play_btn.setText("Play")
+        self._review_runner.close()
+        self._review_runner = ReviewPlaybackRunner()
+        self.statusBar().showMessage("Video playback stopped after a frame-reading error. Press Play to retry.")
+
+    def _show_review_frame(self, frame, seconds, hud=None) -> None:
+        self._review_display_seconds = seconds
         if self._capture.file_path:
             if not self._seek_slider.isSliderDown():
-                self._seek_slider.setValue(round(self._capture.position * 1000))
-            self._video_time.setText(f"{timestamp(self._capture.position)} / {timestamp(self._capture.duration)}")
+                self._seek_slider.setValue(round(seconds * 1000))
+            self._video_time.setText(f"{timestamp(seconds)} / {timestamp(self._capture.duration)}")
 
         self._last_frame = frame
-        self._update_review_position(frame)
+        if hud is None:
+            self._update_review_position(frame)
+        else:
+            self._update_review_position(frame, hud=hud)
         self._update_review_hit()
         self._paint_frame(frame)
         self._follow_review_timeline()
@@ -1480,7 +1579,7 @@ class MainWindow(QMainWindow):
         self._review_hit.setText("Hit event: —")
         if self._review_mode_combo.currentText() != "Custom Room" or not self._timeline:
             return
-        now = self._capture.position
+        now = self._review_seconds
         nearby = [event for event in self._timeline.hit_events
                   if 0 <= now - event["seconds"] <= 1.5]
         if nearby:
@@ -1488,22 +1587,24 @@ class MainWindow(QMainWindow):
             label = "Fall off track" if event["kind"] == "fall" else "Player hit"
             self._review_hit.setText(f"Hit event: {label} · coins {event['before']} → {event['after']}")
 
-    def _update_review_position(self, frame: np.ndarray | None) -> None:
+    def _update_review_position(self, frame: np.ndarray | None, *, hud=None) -> None:
         rank = None
         coins = None
         laps = None
         item = None
         reserve = None
         if frame is not None and self._review_mode_combo.currentText() == "Custom Room":
-            rank = self._position_reader.read(frame)
-            coins = self._coin_reader.read(frame)
-            laps = self._lap_reader.read(frame)
-            item = self._item_reader.read(frame)
-            reserve = self._item_reader.read_secondary(frame)
+            if hud is None:
+                rank = self._position_reader.read(frame)
+                coins = self._coin_reader.read(frame)
+                laps = self._lap_reader.read(frame)
+                item, reserve = self._item_reader.read_pair(frame)
+            else:
+                rank, coins, laps, item, reserve = hud
             if item == "empty" and coins is None:
                 item = None
             if self._timeline:
-                now = self._capture.position
+                now = self._review_seconds
                 for interval in self._timeline.item_spin_intervals:
                     if interval["start"] <= now <= interval["end"]:
                         if interval["slot"] == "main":
@@ -1523,7 +1624,13 @@ class MainWindow(QMainWindow):
         self._review_item.setText(f"Item: {label(item)} · Pocket: {label(reserve)}")
 
     def _update_live_frame(self) -> None:
-        frame = self._live_capture.read_frame()
+        self._poll_live_tracking()
+        try:
+            frame = self._live_reader.read_frame(self._live_capture)
+        except Exception:
+            logger.exception("Live capture failed")
+            self.statusBar().showMessage("Live capture failed. Select the source again to retry.", 5000)
+            return
         if frame is None:
             return
         self._live_last_frame = frame
@@ -1538,27 +1645,11 @@ class MainWindow(QMainWindow):
         else:
             detect_interval = _DETECT_EVERY_N_FRAMES
 
-        if (
-            self._mode_combo.currentText() == "Custom Room"
-            and self._frame_count % detect_interval == 0
-        ):
-            prev_settings = self._state_machine.match_settings
-            self._state_machine.update(frame)
-            self._update_state_label()
-
-            # If the state machine just detected match settings from the
-            # video feed, sync them into the UI widgets.
-            new_settings = self._state_machine.match_settings
-            if (
-                new_settings is not None
-                and new_settings is not prev_settings
-                and prev_settings is not new_settings
-            ):
-                self._load_settings_into_ui(new_settings)
-                self._settings_status.setText("Detected")
-                self._settings_status.setStyleSheet(
-                    "QLabel { color: #4a4; font-weight: bold; margin-top: 4px; }"
-                )
+        now = time.monotonic()
+        if (self._mode_combo.currentText() == "Custom Room"
+                and now - self._last_live_detection_at >= detect_interval / 30):
+            if self._live_runner.submit_frame(frame):
+                self._last_live_detection_at = now
 
         # Skip the expensive scale/paint when the history tab is showing —
         # but tick the history view so the live match timeline refreshes.
@@ -1569,6 +1660,45 @@ class MainWindow(QMainWindow):
         # Convert BGR -> RGB then to QImage
         if self._main_tabs.currentWidget() is self._live_view_tab:
             self._paint_frame(frame, self._video_label)
+
+    def _poll_live_tracking(self) -> None:
+        if self._live_open_future is not None and self._live_open_future.done():
+            try:
+                opened = self._live_open_future.result()
+                action = "Opened" if opened else "Failed to open"
+                self.statusBar().showMessage(f"{action} {self._live_open_label}")
+            except Exception:
+                logger.exception("Opening live capture failed")
+                self.statusBar().showMessage(f"Failed to open {self._live_open_label}")
+            self._live_open_future = None
+        for future in self._live_runner.completed():
+            if future.cancelled():
+                continue
+            try:
+                result = future.result()
+                if future is self._manual_start_future:
+                    message = ("Manual match started" if result else
+                               "Manual match already in progress. Use Reset to start another.")
+                    self.statusBar().showMessage(message, 3000)
+                    self._manual_start_future = None
+            except Exception:
+                logger.exception("Live tracking failed")
+                self.statusBar().showMessage("Live tracking failed. See the log for details.", 5000)
+        settings = self._state_machine.match_settings
+        if settings is not self._seen_live_settings:
+            self._seen_live_settings = settings
+            if settings is not None and settings is self._manual_live_settings:
+                self._settings_status.setText("Manual")
+                self._settings_status.setStyleSheet(
+                    "QLabel { color: #888; font-style: italic; margin-top: 4px; }"
+                )
+            elif settings is not None:
+                self._load_settings_into_ui(settings)
+                self._settings_status.setText("Detected")
+                self._settings_status.setStyleSheet(
+                    "QLabel { color: #4a4; font-weight: bold; margin-top: 4px; }"
+                )
+        self._update_state_label()
 
     def _paint_frame(self, frame: np.ndarray, label: QLabel | None = None) -> None:
         label = label if label is not None else self._review_video_label
@@ -1608,26 +1738,17 @@ class MainWindow(QMainWindow):
             self._race_label.setText("")
 
     def _on_advance(self) -> None:
-        self._state_machine.advance()
-        self._update_state_label()
+        self._live_runner.command(self._state_machine.advance)
 
     def _on_start_manual_match(self) -> None:
         # Push current UI settings into the state machine first so the
         # manual match captures whatever the user currently has selected.
         self._push_settings_to_state_machine()
-        started = self._state_machine.start_manual_match()
-        self._update_state_label()
-        if started:
-            self.statusBar().showMessage("Manual match started", 2500)
-        else:
-            self.statusBar().showMessage(
-                "Manual match not started — already in progress (use Reset first)",
-                3000,
-            )
+        self._manual_start_future = self._live_runner.command(self._state_machine.start_manual_match)
+        self.statusBar().showMessage("Starting manual match…", 2500)
 
     def _on_reset(self) -> None:
-        self._state_machine.reset()
-        self._update_state_label()
+        self._live_runner.command(self._state_machine.reset)
         # Wipe detected settings — push the current UI values as manual.
         self._settings_status.setText("Manual")
         self._settings_status.setStyleSheet(
@@ -1651,10 +1772,19 @@ class MainWindow(QMainWindow):
     # ------------------------------------------------------------------
 
     def closeEvent(self, event) -> None:
+        self._closing = True
         self._timer.stop()
         self._live_timer.stop()
         self._stop_video_analysis()
-        self._state_machine.close()
+        self._live_runner.close()
+        self._review_runner.close()
         self._capture.close()
-        self._live_capture.close()
+        self._live_reader.close(self._live_capture)
+        if self._retired_analysis_threads:
+            # Let queued Qt completion signals release active analysis safely
+            # instead of blocking event processing in QThread.wait().
+            self.setEnabled(False)
+            self.statusBar().showMessage("Closing… finishing the active analysis.")
+            event.ignore()
+            return
         super().closeEvent(event)

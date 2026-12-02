@@ -12,6 +12,32 @@ from PIL import ImageFont as _PILImageFont
 _STUB_FONT = _PILImageFont.load_default(size=20)
 
 
+@pytest.fixture
+def wait_for_review_frame():
+    from PySide6.QtCore import QEventLoop, QTimer
+
+    def wait(window, seconds):
+        # Use the application's event loop rather than starving worker threads
+        # with repeated QTest.qWait calls.
+        loop = QEventLoop()
+        timer = QTimer()
+        def poll():
+            window._update_frame()
+            if window._review_seconds >= seconds - .11:
+                loop.quit()
+        timer.timeout.connect(poll)
+        timer.start(10)
+        timeout = QTimer()
+        timeout.setSingleShot(True)
+        timeout.timeout.connect(loop.quit)
+        timeout.start(5000)
+        loop.exec()
+        timer.stop()
+        timeout.stop()
+        assert window._review_seconds == pytest.approx(seconds, abs=.11)
+    return wait
+
+
 @pytest.fixture(scope="session")
 def stub_fonts():
     """Patch font loading so generate_table tests run without real font files.

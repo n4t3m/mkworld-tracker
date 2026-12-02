@@ -110,7 +110,7 @@ def test_blue_eleventh_place_flash_does_not_read_first(reader):
         assert reader.read(frame_for(name)) == 11
 
 
-def test_position_follows_seek_playback_and_mode_without_affecting_live(tmp_path, monkeypatch):
+def test_position_follows_seek_playback_and_mode_without_affecting_live(tmp_path, monkeypatch, wait_for_review_frame):
     monkeypatch.chdir(tmp_path)
     monkeypatch.setattr(MainWindow, "_start_video_analysis", lambda self: None)
     path = tmp_path / "positions.mp4"
@@ -138,6 +138,7 @@ def test_position_follows_seek_playback_and_mode_without_affecting_live(tmp_path
         window._toggle_playback()
         now[0] += 1.1
         window._update_frame()
+        wait_for_review_frame(window, 1.0)
         assert window._review_position.text() == "Race position: 7th"
         window._toggle_playback()
         window._review_mode_combo.setCurrentText("Time Trial")

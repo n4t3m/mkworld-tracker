@@ -37,6 +37,8 @@ class VideoCapture:
         self._cap: cv2.VideoCapture | None = None
         self._index: int | None = None
         self.file_path: str | None = None
+        self._last_decoded_frame: np.ndarray | None = None
+        self._last_decoded_index = -1
 
     @property
     def fps(self) -> float:
@@ -58,6 +60,8 @@ class VideoCapture:
         return self._cap.get(cv2.CAP_PROP_POS_MSEC) / 1000 if self.is_open else 0.0
 
     def seek(self, seconds: float) -> None:
+        self._last_decoded_frame = None
+        self._last_decoded_index = -1
         if self.is_open and self.file_path:
             self._cap.set(cv2.CAP_PROP_POS_MSEC, max(0.0, min(seconds, self.duration)) * 1000)
 
@@ -85,6 +89,8 @@ class VideoCapture:
         return True
 
     def close(self) -> None:
+        self._last_decoded_frame = None
+        self._last_decoded_index = -1
         self.file_path = None
         if self._cap is not None:
             self._cap.release()
@@ -97,7 +103,11 @@ class VideoCapture:
         ret, frame = self._cap.read()
         if not ret:
             return None
-        return game_frame(frame)
+        frame = game_frame(frame)
+        if self.file_path:
+            self._last_decoded_frame = frame
+            self._last_decoded_index = self.next_frame_index - 1
+        return frame
 
     @property
     def next_frame_index(self) -> int:
@@ -108,8 +118,12 @@ class VideoCapture:
         if not self.is_open or not self.file_path:
             return self.read_frame()
         target = max(0, int(seconds * self.fps))
+        if target == self._last_decoded_index and self._last_decoded_frame is not None:
+            return self._last_decoded_frame
         behind = target - self.next_frame_index
-        if behind < 0 or behind > self.fps / 2:
+        # A short stall is cheaper to catch up with sequential decoding.
+        # Repeated keyframe seeks can otherwise keep a slow reader behind.
+        if behind < 0 or behind > self.fps * 2:
             self._cap.set(cv2.CAP_PROP_POS_FRAMES, target)
         else:
             for _ in range(behind):
