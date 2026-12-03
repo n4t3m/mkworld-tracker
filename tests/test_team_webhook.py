@@ -79,13 +79,13 @@ def test_current_match_leader_is_primary_and_late_results_update_the_latest_scor
     assert "2 / 12 races scored" in early["description"]
     assert "Through race 3 · 1 pending or unverified" in early["description"]
     assert early["fields"][0]["name"].startswith("Race 3 / 12")
-    assert early["fields"][0]["value"] == "BLUX won this race by 2 (42 pts)"
+    assert early["fields"][0]["value"] == "BLUX won the race by 2 points"
     assert "3 / 12 races scored" in late["description"]
     assert "**REDX** — 162 pts\n**BLUX** — 84 pts" in late["description"]
     assert late["fields"][0]["name"].startswith("Race 2 / 12")
 
 
-def test_full_race_totals_and_late_updates_use_authoritative_final_scores(notifications, monkeypatch):
+def test_late_updates_keep_running_totals_and_list_game_scores_separately(notifications, monkeypatch):
     machine, sent, workers = notifications
     record = match([board(n, range(1, 7)) for n in range(1, 13)])
     monkeypatch.setattr(machine, "_build_match_record", lambda: record)
@@ -98,13 +98,14 @@ def test_full_race_totals_and_late_updates_use_authoritative_final_scores(notifi
     workers.pop()()
 
     race, final, late = [message["embeds"][0] for message in sent]
-    assert race["title"] == "🏆 REDX wins by 480 points on race points"
+    assert race["title"] == "🏆 REDX wins"
     assert "12 / 12 races scored" in race["description"]
     assert "**REDX** — 732 pts\n**BLUX** — 252 pts" in race["description"]
     assert final["fields"][0]["value"] == "🤝 REDX and BLUX finish tied"
-    assert final["description"] == "**Final team scores**\n**REDX** — 480 pts\n**BLUX** — 480 pts"
+    assert final["description"] == "**Final results**\n**REDX** — 480 pts\n**BLUX** — 480 pts"
     assert sent[1]["files"] == [("table.png", b"table")]
-    assert late["description"] == final["description"]
+    assert late["description"] == (race["description"] + "\n\n**Final results**\n"
+                                   "**REDX** — 480 pts\n**BLUX** — 480 pts")
 
 
 def test_unmapped_or_incomplete_boards_do_not_change_cumulative_scores():
@@ -164,11 +165,11 @@ def test_live_and_final_webhooks_use_saved_team_and_player_labels(notifications,
     running, final = [payload["embeds"][0] for payload in sent]
     assert running["title"] == "🏆 Comets leads by 40 points"
     assert "**Comets** — 61 pts\n**Orbits** — 21 pts" in running["description"]
-    assert running["fields"][0]["value"].startswith("Comets won this race")
+    assert running["fields"][0]["value"] == "Comets won the race by 40 points"
     assert running["fields"][1]["name"] == "Comets — 61 pts"
     assert "` 1.` Captain" in running["fields"][1]["value"]
     assert "REDX" not in running["fields"][1]["value"]
-    assert final["description"] == "**Final team scores**\n**Comets** — 61 pts\n**Orbits** — 21 pts"
+    assert final["description"] == "**Final results**\n**Comets** — 61 pts\n**Orbits** — 21 pts"
     assert final["fields"][0]["value"] == "🏆 Comets wins by 40 points"
     assert [team.tag for team in rendered[0].final_standings.teams] == ["Comets", "Orbits"]
     assert rendered[0].final_standings.teams[0].players[0].name == "Captain"
@@ -201,7 +202,7 @@ def test_final_webhook_distinguishes_game_scores_from_adjusted_table(notificatio
     workers.pop()()
 
     embed, = sent[0]["embeds"]
-    assert "**Final team scores**\n**REDX** — 174 pts\n**BLUX** — 56 pts" in embed["description"]
+    assert "**Final results**\n**REDX** — 174 pts\n**BLUX** — 56 pts" in embed["description"]
     assert "**Table · 12-player scoring**\n**REDX** — 183 pts\n**BLUX** — 63 pts" in embed["description"]
     assert [team.points for team in rendered[0].final_standings.teams] == [183, 63]
     assert [team.points for team in record.final_standings.teams] == [174, 56]
@@ -209,25 +210,26 @@ def test_final_webhook_distinguishes_game_scores_from_adjusted_table(notificatio
 
 def test_confirmed_short_race_updates_running_standings_immediately(notifications, monkeypatch):
     machine, sent, workers = notifications
-    first, short = [board(number, range(1, 7)) for number in (1, 2)]
+    first, short = [board(number, range(7, 13)) for number in (1, 2)]
     missing = short.placements.pop()
     short.teams = None
-    short.result_evidence = {str(row.place): {"team_color": "red" if row.place <= 6 else "blue"}
+    short.result_evidence = {str(row.place): {"team_color": "blue" if row.place <= 6 else "red"}
                              for row in short.placements}
     record = match([first, short])
     monkeypatch.setattr(machine, "_build_match_record", lambda: record)
     machine._notify_race_results(1)
     assert not workers
 
-    short.disconnect = RaceDisconnect(missing.name, "blue")
+    short.disconnect = RaceDisconnect(missing.name, "red")
     assert RaceRecord.from_dict(short.to_dict()) == short
     machine._notify_race_results(1)
     workers.pop()()
 
     embed, = sent[0]["embeds"]
-    assert "**REDX** — 122 pts\n**BLUX** — 42 pts" in embed["description"]
+    assert "**BLUX** — 122 pts\n**REDX** — 42 pts" in embed["description"]
     assert "2 / 12 races scored" in embed["description"]
     assert "pending" not in embed["description"]
+    assert embed["description"].endswith(f"Including DC points for {missing.name} · 1 point")
     assert any("Player12 (DC)" in field["value"] for field in embed["fields"])
     assert len(record.races[1].placements) == 11
 

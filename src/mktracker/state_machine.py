@@ -2871,7 +2871,8 @@ class GameStateMachine:
                 progress += f"\nThrough race {through} · {missing} pending or unverified"
             elif len(counted) == total_races:
                 progress = f"**Recorded race totals · {total_races} / {total_races} races scored**"
-                title += " on race points"
+                if cumulative[0][1] > cumulative[1][1]:
+                    title = f"🏆 {cumulative[0][0]} wins"
             description = f"{progress}\n{_team_score_lines(cumulative)}"
         else:
             title = "Match standings pending"
@@ -2879,15 +2880,12 @@ class GameStateMachine:
         if self._match_end_notified:
             final_record = corrected_match_record(record, match_dir, team_tags=team_tags)
             if official := final_team_scores(final_record):
-                title = _team_lead(official, final=True)
-                description = f"**Final team scores**\n{_team_score_lines(official)}"
-
-        if race is not observed_race:
-            description += "\n\n11-player board on the 12-player scale. The disconnected player receives 1 point."
+                description += f"\n\n**Final results**\n{_team_score_lines(official)}"
 
         winner_label = team_labels.get(winner_name, winner_name)
         if delta > 0:
-            race_line = f"{winner_label} won this race by {delta} ({winner_pts} pts)"
+            unit = "point" if delta == 1 else "points"
+            race_line = f"{winner_label} won the race by {delta} {unit}"
         else:
             race_winners = ", ".join(team_labels.get(name, name) for name, points in ranked
                                      if points == winner_pts)
@@ -2924,6 +2922,9 @@ class GameStateMachine:
         def _post() -> None:
             player_names = race_player_names(record, match_dir, race_number, counted=counted)
             embed["fields"][1:1] = _build_team_placement_fields(race, ranked, team_labels, player_names)
+            if race is not observed_race and race.disconnect:
+                name = player_names.get(12, race.disconnect.name)
+                embed["description"] += f"\n\nIncluding DC points for {name} · 1 point"
             ok, msg = send_message(
                 url, embeds=[embed], username="MKWorld Tracker", files=files,
             )
@@ -2979,10 +2980,10 @@ class GameStateMachine:
         if colors:
             if ranked := final_team_scores(record):
                 winner_line = _team_lead(ranked, final=True)
-                description = f"**Final team scores**\n{_team_score_lines(ranked)}"
+                description = f"**Final results**\n{_team_score_lines(ranked)}"
             else:
                 recorded, counted = match_team_scores(raw, team_tags)
-                winner_line = "Final team scores unavailable"
+                winner_line = "Final results unavailable"
                 if recorded:
                     description = (
                         f"**Recorded race totals · {len(counted)} / {total_races} races scored**\n"
