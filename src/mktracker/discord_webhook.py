@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import mimetypes
 import urllib.error
 import urllib.request
 import uuid
@@ -71,16 +72,20 @@ def _encode_multipart(
     lines.append(b'Content-Disposition: form-data; name="payload_json"')
     lines.append(b"Content-Type: application/json")
     lines.append(b"")
-    lines.append(json.dumps(body).encode("utf-8"))
+    filenames = [filename.replace('"', "") for filename, _ in files]
+    payload = {**body, "attachments": [
+        {"id": index, "filename": filename} for index, filename in enumerate(filenames)
+    ]}
+    lines.append(json.dumps(payload).encode("utf-8"))
 
-    for i, (filename, data) in enumerate(files):
-        safe = filename.replace('"', "")
+    for i, (safe, (_, data)) in enumerate(zip(filenames, files)):
         lines.append(dash)
         lines.append(
             f'Content-Disposition: form-data; name="files[{i}]"; '
             f'filename="{safe}"'.encode()
         )
-        lines.append(b"Content-Type: application/octet-stream")
+        media = mimetypes.guess_type(safe)[0] or "application/octet-stream"
+        lines.append(f"Content-Type: {media}".encode("ascii"))
         lines.append(b"")
         lines.append(data)
 

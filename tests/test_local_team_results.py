@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import numpy as np
 import time
+from types import SimpleNamespace
 import pytest
 
 import mktracker.state_machine as state_machine_module
@@ -157,6 +158,7 @@ def test_keyed_no_team_final_uses_complete_model_card(monkeypatch):
                                                 for index in range(1, 13)))]
     machine._match_result_detector = Detector()
     machine._name_model = type("Reader", (), {"disabled": False})()
+    machine._dark_race_result_model = None
     monkeypatch.setattr(state_machine_module, "load_api_key", lambda: "test-key")
     monkeypatch.setattr(machine, "_handle_finalizing_match_gemini",
                         lambda _frame: (_ for _ in ()).throw(AssertionError("Gemini called")))
@@ -182,6 +184,7 @@ def test_keyed_no_team_final_falls_back_when_name_differs_from_roster(monkeypatc
                                placements=tuple((index, f"Player {index}")
                                                 for index in range(1, 13)))]
     machine._name_model = type("Reader", (), {"disabled": False})()
+    machine._dark_race_result_model = None
     machine._match_result_detector = type("Detector", (), {
         "detect": lambda _self, _frame, **_kwargs: {
             "results": [(name, score) for _, _, name, score in rows],
@@ -220,6 +223,7 @@ def test_keyed_live_final_uses_complete_model_card(monkeypatch):
                                                 for index, (_, _, name, _) in enumerate(rows, 1)))]
     machine._match_result_detector = Detector()
     machine._color_name_model = type("Reader", (), {"disabled": False})()
+    machine._race_result_model = None
     monkeypatch.setattr(state_machine_module, "load_api_key", lambda: "test-key")
     monkeypatch.setattr(machine, "_handle_finalizing_match_gemini",
                         lambda _frame: (_ for _ in ()).throw(AssertionError("Gemini called")))
@@ -243,6 +247,7 @@ def test_keyed_live_final_keeps_gemini_fallback_for_partial_model(monkeypatch):
                                placements=tuple((index, f"Player {index}")
                                                 for index in range(1, 13)))]
     machine._color_name_model = type("Reader", (), {"disabled": False})()
+    machine._race_result_model = None
     machine._match_result_detector = type("Detector", (), {
         "detect": lambda _self, _frame, **_kwargs: {
             "results": [("Player 1", 100)],
@@ -258,20 +263,22 @@ def test_keyed_live_final_keeps_gemini_fallback_for_partial_model(monkeypatch):
 
 
 @pytest.mark.parametrize("teams,column_count,rows_per_column", [
+    ("No Teams", 1, 12),
     ("No Teams", 2, 12),
     ("Three Teams", 3, 8),
 ])
-def test_keyed_24p_final_runs_model_off_capture_thread(
+def test_keyed_final_runs_model_off_capture_thread(
     monkeypatch, teams, column_count, rows_per_column,
 ):
+    player_count = column_count * rows_per_column
     rows = [(column, row, f"Player {column}-{row}",
              30 - row - (column * rows_per_column if teams == "No Teams" else 0))
             for column in range(column_count) for row in range(rows_per_column)]
     dispatched = []
 
     class DeferredThread:
-        def __init__(self, *, target, args, **_kwargs):
-            self.target, self.args = target, args
+        def __init__(self, *, target, args, kwargs, **_options):
+            self.target, self.args, self.kwargs = target, args, kwargs
 
         def start(self):
             dispatched.append(self)
@@ -287,8 +294,8 @@ def test_keyed_24p_final_runs_model_off_capture_thread(
 
         @staticmethod
         def detect(_frame, **kwargs):
-            assert kwargs == {"teams": teams, "player_count": 24,
-                              "model_only": True}
+            assert kwargs == {"teams": teams, "player_count": player_count,
+                              "model_only": True, "allow_missing_names": True}
             return {"results": [(name, score) for _, _, name, score in rows],
                     "model_rows": rows}
 
@@ -302,6 +309,7 @@ def test_keyed_24p_final_runs_model_off_capture_thread(
         machine._dark_race_result_model = type("Reader", (), {"disabled": False})()
     else:
         machine._race_result_model = type("Reader", (), {"disabled": False})()
+    machine._state = GameState.FINALIZING_MATCH
     machine._match_banner_seen_at = time.monotonic() - 2
     monkeypatch.setattr(state_machine_module, "load_api_key", lambda: "test-key")
     monkeypatch.setattr(state_machine_module, "MatchResultDetector", ModelDetector)
@@ -314,14 +322,16 @@ def test_keyed_24p_final_runs_model_off_capture_thread(
 
     machine._handle_finalizing_match(np.zeros((4, 4, 3), dtype=np.uint8))
     assert len(dispatched) == 1
-    assert machine.state is GameState.WAITING_FOR_MATCH
+    assert machine.state is GameState.FINALIZING_MATCH
     assert machine._local_final_standings is None
-    dispatched[0].target(*dispatched[0].args)
+    dispatched[0].target(*dispatched[0].args, **dispatched[0].kwargs)
+    machine._handle_finalizing_match(np.zeros((4, 4, 3), dtype=np.uint8))
+    assert machine.state is GameState.WAITING_FOR_MATCH
     assert machine._match_final_results == [(name, score) for _, _, name, score in rows]
     assert machine._local_final_standings is not None
     if teams == "No Teams":
         assert machine._local_final_standings.teams is None
-        assert len(machine._local_final_standings.players) == 24
+        assert len(machine._local_final_standings.players) == player_count
     else:
         assert [team.points for team in machine._local_final_standings.teams] == [212] * 3
 
@@ -345,3 +355,80 @@ def test_keyed_24p_final_falls_back_when_model_is_partial(monkeypatch):
         np.zeros((4, 4, 3), dtype=np.uint8), "Three Teams",
         [f"Player {index}" for index in range(24)], machine._match_seq, None)
     assert len(calls) == 1
+
+
+@pytest.mark.parametrize("outcome", ["complete", "incomplete", "stale"])
+def test_local_final_card_retries_only_distinct_visible_frames(monkeypatch, outcome):
+    scores = ((98, 93, 91, 79, 74, 63), (94, 90, 86, 80, 75, 61))
+    rows = [(column, row, f"Player {column}-{row}", score)
+            for column, team in enumerate(scores) for row, score in enumerate(team)]
+    now = SimpleNamespace(seconds=3.)
+    jobs, attempts, notified, stale = [], [], [], []
+
+    class Worker:
+        def __init__(self, *, target, args, kwargs, **_options):
+            self.run = lambda: target(*args, **kwargs)
+
+        def start(self):
+            jobs.append(self.run)
+
+    class Detector:
+        def __init__(self, *_readers, **_options):
+            pass
+
+        def _has_result_banner(self, frame, **_options):
+            return frame[0, 0, 0] != 0
+
+        def detect(self, frame, **options):
+            assert options["model_only"]
+            sample = int(frame[0, 0, 0])
+            attempts.append(sample)
+            visible = rows if sample == 2 and outcome != "incomplete" else rows[:-1]
+            return {"model_rows": visible}
+
+    monkeypatch.setattr(state_machine_module, "load_api_key", lambda: "")
+    monkeypatch.setattr(state_machine_module, "time", SimpleNamespace(monotonic=lambda: now.seconds))
+    monkeypatch.setattr(state_machine_module, "MatchResultDetector", Detector)
+    monkeypatch.setattr(state_machine_module.threading, "Thread", Worker)
+    monkeypatch.setattr(state_machine_module.NameModelReader, "available", lambda: False)
+    monkeypatch.setattr(state_machine_module.NameModelReader, "color_available", lambda: False)
+    machine = GameStateMachine()
+    machine._race_result_model = SimpleNamespace(disabled=False)
+    machine._state = GameState.FINALIZING_MATCH
+    machine._match_settings = MatchSettings(
+        "150cc", "Two Teams", "Normal", "No COM", 12, "10 seconds")
+    machine._races = [RaceInfo("Track", (), expected_players=12)]
+    machine._preview_slots = 12
+    machine._match_banner_seen_at = 1.
+    monkeypatch.setattr(machine, "_completed_final_roster", lambda *_: [row[2] for row in rows])
+    for method in ("_save_frame", "_dump_match_summary", "_save_match_record"):
+        monkeypatch.setattr(machine, method, lambda *_: None)
+    monkeypatch.setattr(machine, "_notify_match_ended", lambda: notified.append(True))
+    monkeypatch.setattr(machine, "_apply_stale_local_final_card", lambda *_: stale.append(True))
+
+    def capture(seconds, value):
+        now.seconds = seconds
+        machine._handle_finalizing_match(np.full((4, 4, 3), value, dtype=np.uint8))
+
+    capture(3., 1)
+    capture(5., 1)  # Identical captured frame.
+    capture(5.5, 0)  # A brief loss of the banner cannot enter the retry queue.
+    capture(7., 2)
+    assert len(jobs) == 1 and attempts == []
+
+    if outcome == "stale":
+        machine.reset()
+    elif outcome == "incomplete":
+        capture(14., 2)  # The retry window closes even on a frozen card.
+        assert machine.state is GameState.WAITING_FOR_MATCH
+    jobs[0]()
+    assert attempts == [1, 2]
+    if outcome == "complete":
+        capture(8., 2)
+        assert machine.state is GameState.WAITING_FOR_MATCH
+        assert [team.points for team in machine._local_final_standings.teams] == [498, 486]
+        assert notified == [True]
+    else:
+        assert machine._local_final_standings is None
+        assert notified == []
+        assert stale == ([True] if outcome == "stale" else [])
