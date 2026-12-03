@@ -343,8 +343,11 @@ to the other’s name and confirm the combination. Players seen together stay on
 separate rows. Corrections are saved with the live match or recording and survive
 refreshing the OCR results. **DC?** indicates a possible disconnect or departure
 inferred from a full results board. A dash indicates an unavailable placement.
-**Total points** adds the player's points from complete 12- and 24-player
-results boards. Hover over the total to see how many races it includes.
+**Total points** adds the player's points from verified results. In Live View
+the open window updates as results are saved, using the same points as the
+Discord race updates. If an 11-player board confirms a disconnect in a
+12-player match, **12 (DC)** marks the one-point award. The game’s final team
+score appears separately from the recorded race totals.
 
 Corrected names also appear in the live match's results table in **Match History**.
 In **Video Review**, select **View Table** for standings sorted by **Total

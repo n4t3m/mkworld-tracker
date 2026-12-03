@@ -149,9 +149,9 @@ def test_live_and_final_webhooks_use_saved_team_and_player_labels(notifications,
     players = placement_players(live_placement_races(record), {})
     renamed = next(player for player in players if player.name == "REDX Player1")
     corrections, _ = change_player_name(players, {}, renamed.identity, "Captain")
-    save_player_corrections(tmp_path / PLAYER_CORRECTIONS_FILE, corrections)
 
     machine._notify_race_results(0)
+    save_player_corrections(tmp_path / PLAYER_CORRECTIONS_FILE, corrections)
     # Older saved finals may have only the previously recognized tag.
     teams = [replace(team, color=None, players=[replace(p, score=10) for p in team.players])
              for team in race.teams]

@@ -64,7 +64,9 @@ from mktracker.match_record import (
     final_standings_from_gemini,
     race_fields_from_gemini,
 )
-from mktracker.results_table import corrected_match_record, match_table_record, match_team_tags, race_player_names
+from mktracker.results_table import (
+    corrected_match_record, final_team_scores, match_table_record, match_team_tags, race_player_names,
+)
 from mktracker.player_placements import PLAYER_CORRECTIONS_FILE, load_player_corrections
 from mktracker.table_generator import generate_table
 from mktracker.team_tags import TeamColors
@@ -136,18 +138,6 @@ def _team_lead(ranked: list[tuple[str, int]], *, final: bool = False) -> str:
 
 def _team_score_lines(ranked: list[tuple[str, int]]) -> str:
     return "\n".join(f"**{name}** — {points} pts" for name, points in ranked)
-
-
-def _final_team_scores(record: MatchRecord) -> list[tuple[str, int]]:
-    colors = TEAM_COLOR_ORDER.get(record.settings.teams)
-    standings = record.final_standings
-    if not colors or not standings or not standings.teams or len(standings.teams) != len(colors):
-        return []
-    ranked = [(team.tag or team.name or f"Team {i}", team.points)
-              for i, team in enumerate(standings.teams, 1) if team.points is not None]
-    if len(ranked) != len(colors):
-        return []
-    return sorted(ranked, key=lambda row: -row[1])
 
 
 def _load_track_icon_bytes(track_name: str | None) -> tuple[str, bytes] | None:
@@ -2868,11 +2858,6 @@ class GameStateMachine:
                 color = identities.group_color(groups[name]) if name in groups else identities.label_color(name)
                 if color in team_tags:
                     team_labels[name] = team_tags[color]
-        label_record = (dataclasses.replace(record, races=[
-            race if item is observed_race else item for item in record.races
-        ]) if race is not observed_race else record)
-        player_names = race_player_names(label_record, match_dir, race_number)
-
         cumulative, counted = match_team_scores(record, team_tags)
         latest_result = max((item.race_number for item in record.races if item.placements), default=race_number)
         finished = len(record.races) - (self._state is GameState.WAITING_FOR_RACE_END)
@@ -2893,9 +2878,10 @@ class GameStateMachine:
             description = f"{progress}\nWaiting for comparable team results."
         if self._match_end_notified:
             final_record = corrected_match_record(record, match_dir, team_tags=team_tags)
-            if official := _final_team_scores(final_record):
+            if official := final_team_scores(final_record):
                 title = _team_lead(official, final=True)
                 description = f"**Final team scores**\n{_team_score_lines(official)}"
+
         if race is not observed_race:
             description += "\n\n11-player board on the 12-player scale. The disconnected player receives 1 point."
 
@@ -2907,8 +2893,6 @@ class GameStateMachine:
                                      if points == winner_pts)
             race_line = f"{race_winners} tied this race at {winner_pts} pts"
 
-        team_fields = _build_team_placement_fields(race, ranked, team_labels, player_names)
-
         unix_ts = int(time.time())
         embed: dict = {
             "title": title[:256],
@@ -2916,7 +2900,6 @@ class GameStateMachine:
             "color": 0x3498DB,
             "fields": [
                 {"name": f"Race {race_number} / {total_races} — {track}", "value": race_line, "inline": False},
-                *team_fields,
                 {
                     "name": "Finished",
                     "value": f"<t:{unix_ts}:F> (<t:{unix_ts}:R>)",
@@ -2939,6 +2922,8 @@ class GameStateMachine:
             embed["image"] = {"url": f"attachment://{filename}"}
 
         def _post() -> None:
+            player_names = race_player_names(record, match_dir, race_number, counted=counted)
+            embed["fields"][1:1] = _build_team_placement_fields(race, ranked, team_labels, player_names)
             ok, msg = send_message(
                 url, embeds=[embed], username="MKWorld Tracker", files=files,
             )
@@ -2992,7 +2977,7 @@ class GameStateMachine:
         colors = TEAM_COLOR_ORDER.get(record.settings.teams)
         description = None
         if colors:
-            if ranked := _final_team_scores(record):
+            if ranked := final_team_scores(record):
                 winner_line = _team_lead(ranked, final=True)
                 description = f"**Final team scores**\n{_team_score_lines(ranked)}"
             else:
@@ -3038,7 +3023,7 @@ class GameStateMachine:
             if description:
                 embed["description"] = description
             if table_record.final_standings != record.final_standings:
-                adjusted = _final_team_scores(table_record)
+                adjusted = final_team_scores(table_record)
                 if adjusted:
                     embed["description"] += f"\n\n**Table · 12-player scoring**\n{_team_score_lines(adjusted)}"
             files: list[tuple[str, bytes]] | None = None

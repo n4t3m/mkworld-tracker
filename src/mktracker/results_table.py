@@ -4,15 +4,15 @@ from dataclasses import dataclass, replace
 import logging
 from pathlib import Path
 
-from mktracker.live_score_evidence import live_score_evidence
+from mktracker.live_score_evidence import corroborate_live_boards, live_score_evidence
 from mktracker.match_record import FinalStandings, MatchRecord, PlayerPlacement, TeamGroup
 from mktracker.player_placements import (
-    PLAYER_CORRECTIONS_FILE, PlacementRace, PlayerCorrection, _key, live_placement_races,
+    PLAYER_CORRECTIONS_FILE, PlacementPlayer, PlacementRace, PlayerCorrection, _key, live_placement_races,
     load_player_corrections, placement_players,
 )
 from mktracker.team_scoring import (
-    MK_POINTS_11P, MK_POINTS_12P, TEAM_COLOR_ORDER, infer_team_tag, name_without_team_tag,
-    points_for_place, team_format_from_colors,
+    MK_POINTS_11P, MK_POINTS_12P, TEAM_COLOR_ORDER, infer_team_tag, match_team_scores,
+    name_without_team_tag, points_for_place, race_for_scoring, team_format_from_colors,
 )
 from mktracker.team_tags import TeamColors, load_team_tags
 
@@ -28,20 +28,47 @@ def match_team_tags(record: MatchRecord, match_dir: Path | None) -> dict[str, st
     return {}
 
 
-def race_player_names(record: MatchRecord, match_dir: Path | None, race_number: int) -> dict[int, str]:
-    if match_dir is None:
-        return {}
-    try:
-        corrections = load_player_corrections(match_dir / PLAYER_CORRECTIONS_FILE)
-    except (OSError, ValueError):
-        logger.warning("Could not load saved race player corrections", exc_info=True)
-        return {}
-    if not corrections:
-        return {}
-    return {row.rank: corrections[player.identity].name
-            for player in placement_players(live_placement_races(record), corrections)
-            if not player.uncertain and player.identity in corrections
-            and (row := player.results.get(race_number))}
+@dataclass
+class LiveMatchPlacements:
+    races: list[PlacementRace]
+    players: list[PlacementPlayer]
+    scoring_sizes: dict[int, int]
+    team_scores: list[tuple[str, int]]
+
+
+def live_match_placements(
+    record: MatchRecord, corrections: dict[str, PlayerCorrection], *,
+    counted: set[int] | None = None, team_tags: dict[str, str] | None = None,
+) -> LiveMatchPlacements:
+    """Build the live placement matrix using the same race awards as Discord."""
+    projected = replace(record, races=[race_for_scoring(race, record.settings) for race in record.races])
+    boards = live_placement_races(projected)
+    team_scores = []
+    if record.settings.teams in TEAM_COLOR_ORDER:
+        if counted is None:
+            team_scores, counted = match_team_scores(record, team_tags)
+    else:
+        counted = {board.number for board in boards if board.complete}
+    scoring_sizes = {board.number: board.expected or len(board.placements)
+                     for board in boards if board.number in counted}
+    if record.settings.teams == "Two Teams":
+        boards = corroborate_live_boards(boards, counted)
+    players = placement_players(boards, corrections, results_first=True)
+    return LiveMatchPlacements(boards, players, scoring_sizes, team_scores)
+
+
+def race_player_names(
+    record: MatchRecord, match_dir: Path | None, race_number: int, *, counted: set[int] | None = None,
+) -> dict[int, str]:
+    corrections = {}
+    if match_dir is not None:
+        try:
+            corrections = load_player_corrections(match_dir / PLAYER_CORRECTIONS_FILE)
+        except (OSError, ValueError):
+            logger.warning("Could not load saved race player corrections", exc_info=True)
+    return {row.rank: player.name
+            for player in live_match_placements(record, corrections, counted=counted).players
+            if (row := player.results.get(race_number))}
 
 
 def corrected_match_record(
@@ -69,6 +96,16 @@ def corrected_match_record(
     return replace(updated, final_standings=replace(updated.final_standings, teams=teams))
 
 
+def final_team_scores(record: MatchRecord) -> list[tuple[str, int]]:
+    colors = TEAM_COLOR_ORDER.get(record.settings.teams)
+    standings = record.final_standings
+    if not colors or not standings or not standings.teams or len(standings.teams) != len(colors):
+        return []
+    ranked = [(team.tag or team.name or f"Team {i}", team.points)
+              for i, team in enumerate(standings.teams, 1) if team.points is not None]
+    return sorted(ranked, key=lambda row: -row[1]) if len(ranked) == len(colors) else []
+
+
 def _corrected_final_names(record: MatchRecord, match_dir: Path | None) -> MatchRecord:
     standings = record.final_standings
     if standings is None or match_dir is None:
@@ -85,7 +122,7 @@ def _corrected_final_names(record: MatchRecord, match_dir: Path | None) -> Match
     for identity, correction in corrections.items():
         for alias in correction.aliases:
             owners[alias.replace(" ", "")].add(identity)
-    for player in placement_players(live_placement_races(record), corrections):
+    for player in live_match_placements(record, corrections).players:
         # Use the cross-race link when a recorded spelling was assigned to
         # this identity, including a corroborated OCR variant of an alias.
         for name in player.aliases | {row.name for row in player.results.values()}:

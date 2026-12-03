@@ -9,6 +9,10 @@ from PySide6.QtWidgets import (
 )
 from mktracker.team_scoring import TEAM_COLOR_ORDER
 from mktracker.team_tags import TEAM_TAG_MAX_LENGTH, load_team_tags, save_team_tags
+from mktracker.match_record import MatchRecord
+from mktracker.results_table import (
+    corrected_match_record, final_team_scores, live_match_placements, match_team_tags,
+)
 
 from mktracker.player_placements import (
     PlacementRace, change_player_name, load_player_corrections, placement_players,
@@ -25,6 +29,7 @@ class PlayerPlacementsDialog(QDialog):
         self.resize(1150, 620)
         self._path: Path | None = None
         self._races: list[PlacementRace] = []
+        self._live_record: MatchRecord | None = None
         self._corrections = {}
         self._read_error = ""
         self._players = []
@@ -35,6 +40,11 @@ class PlayerPlacementsDialog(QDialog):
         self.context = QLabel()
         self.context.setTextFormat(Qt.TextFormat.PlainText)
         layout.addWidget(self.context)
+        self.score_summary = QLabel()
+        self.score_summary.setTextFormat(Qt.TextFormat.PlainText)
+        self.score_summary.setWordWrap(True)
+        self.score_summary.hide()
+        layout.addWidget(self.score_summary)
         self.table = QTableWidget(0, 2)
         self.table.setHorizontalHeaderLabels(["Player", "Total points"])
         self.table.setAlternatingRowColors(True)
@@ -69,12 +79,13 @@ class PlayerPlacementsDialog(QDialog):
         layout.addLayout(actions)
 
     def set_session(
-        self, path: Path | None, caption: str, races: list[PlacementRace], *, team_rule: str = "",
+        self, path: Path | None, caption: str, races: list[PlacementRace], *,
+        team_rule: str = "", live_record: MatchRecord | None = None,
     ) -> None:
         new_session = path != self._path
         self._team_rule = team_rule
         self.context.setText(caption)
-        if new_session:
+        if new_session or live_record is not None:
             self._corrections = {}
             self._read_error = ""
             if path is not None:
@@ -82,7 +93,9 @@ class PlayerPlacementsDialog(QDialog):
                     self._corrections = load_player_corrections(path)
                 except (OSError, ValueError) as exc:
                     self._read_error = str(exc)
-        if new_session or races != self._races:
+        live_changed = live_record != self._live_record
+        self._live_record = live_record
+        if new_session or live_changed or live_record is not None or races != self._races:
             self._path, self._races = path, races
             self._render(None if new_session else self._selected_identity())
         else:
@@ -108,10 +121,28 @@ class PlayerPlacementsDialog(QDialog):
             self.hint.setText("Player names and placements appear as race results are read.")
         else:
             self.hint.setText("Select a player to edit their name. DC? means a possible disconnect or departure. "
-                              "≈ marks an inferred name match. Points use complete 12- or 24-player results.")
+                              "≈ marks an inferred name match. Points use verified race results.")
 
     def _render(self, selected: str | None) -> None:
-        self._players = placement_players(self._races, self._corrections)
+        summary = []
+        if self._live_record is not None:
+            directory = self._path.parent if self._path is not None else None
+            team_tags = match_team_tags(self._live_record, directory)
+            view = live_match_placements(self._live_record, self._corrections, team_tags=team_tags)
+            self._races, self._players = view.races, view.players
+            scoring_sizes = view.scoring_sizes
+            for heading, scores in (
+                ("Recorded team points", view.team_scores),
+                ("Official game score", final_team_scores(
+                    corrected_match_record(self._live_record, directory, team_tags=team_tags))),
+            ):
+                if scores:
+                    summary.append(f"{heading} · " + " · ".join(f"{name} {score} pts" for name, score in scores))
+        else:
+            self._players = placement_players(self._races, self._corrections)
+            scoring_sizes = {race.number: race.expected for race in self._races if race.complete}
+        self.score_summary.setText("\n".join(summary))
+        self.score_summary.setVisible(bool(summary))
         table = self.table
         scroll = table.horizontalScrollBar().value(), table.verticalScrollBar().value()
         table.blockSignals(True)
@@ -120,9 +151,8 @@ class PlayerPlacementsDialog(QDialog):
         table.setRowCount(len(self._players))
         table.selectionModel().clear()
         table.setHorizontalHeaderLabels(["Player", "Total points", *(f"Race {race.number}" for race in self._races)])
-        scoring_sizes = {race.number: race.expected for race in self._races if race.complete}
         table.horizontalHeaderItem(1).setToolTip(
-            f"Points from complete results. {len(scoring_sizes)} of {len(self._races)} races can be scored.")
+            f"Points from verified results. {len(scoring_sizes)} of {len(self._races)} races can be scored.")
         for column, race in enumerate(self._races, 2):
             table.horizontalHeaderItem(column).setToolTip(race.course)
         for row, player in enumerate(self._players):
@@ -138,7 +168,13 @@ class PlayerPlacementsDialog(QDialog):
             table.setItem(row, 1, total)
             for column, race in enumerate(self._races, 2):
                 placement = player.results.get(race.number)
-                if placement:
+                if placement and self._team_rule in TEAM_COLOR_ORDER and race.number not in scoring_sizes:
+                    cell = QTableWidgetItem("—")
+                    cell.setToolTip("Waiting for the race result to be verified.")
+                elif placement and placement.disconnected:
+                    cell = QTableWidgetItem(f"{placement.rank} (DC)")
+                    cell.setToolTip("Confirmed disconnect. Awarded 1 point on the 12-player scale.")
+                elif placement:
                     inferred = race.number in player.inferred_races
                     cell = QTableWidgetItem(f"{placement.rank} ≈" if inferred else str(placement.rank))
                     reading = f"Scoreboard read {placement.original or placement.name}"
@@ -199,6 +235,8 @@ class PlayerPlacementsDialog(QDialog):
                     QMessageBox.warning(dialog, "Team Tag Override Failed", str(exc))
                     return
                 dialog.accept()
+                if self._live_record is not None:
+                    self._render(self._selected_identity())
                 self.correctionsChanged.emit(path)
 
             buttons.accepted.connect(save)

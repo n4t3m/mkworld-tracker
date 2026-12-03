@@ -6,7 +6,8 @@ from difflib import SequenceMatcher
 import unicodedata
 
 from mktracker.match_record import MatchRecord
-from mktracker.player_placements import PlacementRace, PlayerCorrection, _key, live_placement_races
+from mktracker.detection.name_consensus import similar_names
+from mktracker.player_placements import Placement, PlacementRace, PlayerCorrection, _key, live_placement_races
 from mktracker.team_scoring import MK_POINTS_11P, MK_POINTS_12P
 
 
@@ -48,6 +49,76 @@ def _unique_assignment(options: list[set[int]]) -> dict[int, int] | None:
 
     visit(dict(enumerate(options)), {})
     return solutions[0] if len(solutions) == 1 else None
+
+
+def _spelling(value: str) -> str:
+    return unicodedata.normalize("NFKC", _key(value)).replace(" ", "")
+
+
+def _row_spellings(row: Placement) -> set[str]:
+    return {_spelling(value) for value in (row.name, row.original, *row.alternatives) if value}
+
+
+def _shares_short_tag(first: str, second: str) -> bool:
+    first_name, second_name = _name(first), _name(second)
+    prefix, word = sorted((first_name, second_name), key=len)
+    # A clipped short name carries little evidence on its own. A matching
+    # distinctive symbol and two visible letters can corroborate the match.
+    return (2 <= len(prefix) <= 3 and word.startswith(prefix)
+            and "".join(char for char in first if char.isdecimal())
+            == "".join(char for char in second if char.isdecimal())
+            and any(unicodedata.category(char) == "So" and char in second for char in first))
+
+
+def corroborate_live_boards(boards: list[PlacementRace], scored: set[int]) -> list[PlacementRace]:
+    """Link supported OCR variants across complete colored 12-player boards."""
+    roster = {}
+    colors = {}
+    observed: dict[int, set[str]] = {}
+    evidence: dict[int, set[str]] = {}
+    matched = []
+    for board in boards:
+        by_rank = dict(board.team_colors)
+        if (board.number not in scored or board.expected != 12 or not board.complete
+                or set(by_rank) != set(range(1, 13)) or Counter(by_rank.values()) != {"red": 6, "blue": 6}):
+            matched.append(board)
+            continue
+        if not roster:
+            roster = {row.rank: row.name for row in board.placements}
+            colors = by_rank
+            observed = {row.rank: {_spelling(row.name)} for row in board.placements}
+            evidence = {row.rank: _row_spellings(row) for row in board.placements}
+            matched.append(board)
+            continue
+
+        results = {}
+        for color in ("red", "blue"):
+            rows = [row for row in board.placements if by_rank[row.rank] == color]
+            team = {player for player, team_color in colors.items() if team_color == color}
+            options = []
+            for row in rows:
+                key = _spelling(row.name)
+                direct = {player for player, names in observed.items() if key in names}
+                possible = direct or {
+                    player for player, names in observed.items()
+                    if any(similar_names(key, name) for name in names)
+                }
+                if not possible:
+                    spellings = _row_spellings(row)
+                    possible = {player for player, aliases in evidence.items() if
+                                spellings & aliases or any(
+                                    _shares_short_tag(first, second)
+                                    for first in spellings for second in aliases)}
+                options.append(possible & team)
+            assignment = _unique_assignment(options)
+            if assignment is not None:
+                for index, player in assignment.items():
+                    row = rows[index]
+                    observed[player].add(_spelling(row.name))
+                    evidence[player].update(_row_spellings(row))
+                    results[row.rank] = replace(row, name=roster[player], original=row.original or row.name)
+        matched.append(replace(board, placements=tuple(results.get(row.rank, row) for row in board.placements)))
+    return matched
 
 
 @dataclass

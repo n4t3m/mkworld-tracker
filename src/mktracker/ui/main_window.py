@@ -74,7 +74,7 @@ from mktracker.recording_quality import recording_quality
 from mktracker.recording_score import score_recording
 from mktracker.match_record import MATCH_FILE, MatchRecord
 from mktracker.player_placements import (
-    PLAYER_CORRECTIONS_FILE, live_placement_races, load_player_corrections, video_placement_races,
+    PLAYER_CORRECTIONS_FILE, load_player_corrections, video_placement_races,
 )
 from mktracker.video_analysis import analyze_video, finish_video_analysis, refresh_names, scan_team_layout
 from mktracker.video_final_standings import scan_final_standings
@@ -899,7 +899,13 @@ class MainWindow(QMainWindow):
             return
         try:
             stat = (directory / MATCH_FILE).stat()
-            stamp = (directory, stat.st_mtime_ns, stat.st_size)
+            correction_path = directory / PLAYER_CORRECTIONS_FILE
+            try:
+                correction_stat = correction_path.stat()
+                correction_stamp = (correction_stat.st_mtime_ns, correction_stat.st_size)
+            except FileNotFoundError:
+                correction_stamp = None
+            stamp = (directory, stat.st_mtime_ns, stat.st_size, correction_stamp)
             if stamp == self._live_placements_stamp:
                 return
             record = MatchRecord.load(directory)
@@ -908,8 +914,8 @@ class MainWindow(QMainWindow):
                 dialog.set_session(None, "Live View · Waiting for the saved match", [])
             return
         self._live_placements_stamp = stamp
-        dialog.set_session(directory / PLAYER_CORRECTIONS_FILE, f"Live View · Match {record.match_id}",
-                           live_placement_races(record), team_rule=record.settings.teams)
+        dialog.set_session(correction_path, f"Live View · Match {record.match_id}", [],
+                           team_rule=record.settings.teams, live_record=record)
 
     def _live_names_changed(self, path: Path) -> None:
         self._live_runner.command(self._state_machine.refresh_match_table, path.parent)

@@ -14,7 +14,7 @@ from mktracker.match_record import (
     FinalStandings, MatchRecord, MatchSettingsRecord, PlayerPlacement, RaceRecord, TeamGroup,
 )
 from mktracker.player_placements import (
-    Placement, PlacementRace, change_player_name, live_placement_races, load_player_corrections,
+    Placement, PlacementRace, PlayerCorrection, change_player_name, live_placement_races, load_player_corrections,
     placement_players, save_player_corrections, video_placement_races,
 )
 from mktracker.results_table import corrected_match_record, recording_standings
@@ -286,6 +286,24 @@ def test_team_table_applies_name_to_tagged_and_flat_rows(tmp_path):
     assert [(row.name, row.score) for row in updated.players] == [("Ty", 85), ("ArTyphoeus", 73)]
     assert [team.players[0].name for team in updated.teams] == ["Ty", "Typhoeus"]
     assert standings.teams[0].players[0].name == "Typhoeus"
+
+
+def test_renaming_an_old_override_preserves_its_saved_final_card_name(tmp_path):
+    settings = MatchSettingsRecord("150cc", "Two Teams", "Normal", "No COM", 12, "10 seconds")
+    race = RaceRecord(1, "Acorn Heights", [], placements=[PlayerPlacement(1, "p★")])
+    optik = PlayerPlacement(1, "optik", 108)
+    standings = FinalStandings("two_teams", [optik], [TeamGroup("Blue", 108, True, [optik], color="blue")])
+    record = MatchRecord("live", datetime.now().isoformat(), None, settings, [race], final_standings=standings)
+    identity = "name:p★"
+    old = {identity: PlayerCorrection("optik", ("p★",))}
+    players = placement_players(live_placement_races(record), old)
+    corrections, _ = change_player_name(players, old, identity, "Д optik")
+    save_player_corrections(tmp_path / "player_identities.json", corrections)
+
+    updated = corrected_match_record(record, tmp_path).final_standings
+    assert updated.players == [PlayerPlacement(1, "Д optik", 108)]
+    assert updated.teams[0].color == "blue"
+    assert updated.teams[0].points == 108
 
 
 @pytest.mark.parametrize("colors", [

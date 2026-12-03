@@ -29,6 +29,7 @@ class Placement:
     original: str = ""
     preview: str = ""
     alternatives: tuple[str, ...] = ()
+    disconnected: bool = False
 
 
 @dataclass(frozen=True)
@@ -71,7 +72,7 @@ def live_placement_races(record: MatchRecord) -> list[PlacementRace]:
 def _placement(rank: int, name: str, evidence: dict, raw_field: str) -> Placement:
     row = evidence.get(str(rank), {})
     return Placement(rank, name, row.get(raw_field) or "", row.get("preview_match") or "",
-                     tuple(row.get("alternatives") or ()))
+                     tuple(row.get("alternatives") or ()), row.get("status") == "disconnect")
 
 
 def _expected_size(roster: Sequence[str], placements: Sequence[Placement]) -> int | None:
@@ -229,7 +230,9 @@ def _link_roster_spellings(seen, together, aliases, edited_aliases, links, previ
     return linked
 
 
-def placement_players(races: list[PlacementRace], corrections: dict[str, PlayerCorrection]) -> list[PlacementPlayer]:
+def placement_players(
+    races: list[PlacementRace], corrections: dict[str, PlayerCorrection], *, results_first: bool = False,
+) -> list[PlacementPlayer]:
     edited_aliases = {alias: identity for identity, correction in corrections.items()
                       for alias in correction.aliases}
     spellings: dict[str, set[str]] = defaultdict(set)
@@ -339,8 +342,10 @@ def placement_players(races: list[PlacementRace], corrections: dict[str, PlayerC
         repeated = Counter(identity for _, identity in rows)
         preview_keys = {_key(name) for name in race.roster if _key(name)}
         repeated_preview = Counter(preview_identity_for(key) for key in preview_keys)
-        conflicts = {identity for counts in (repeated, repeated_preview)
-                     for identity, count in counts.items() if count > 1}
+        preview_conflicts = {identity for identity, count in repeated_preview.items() if count > 1}
+        conflicts = {identity for identity, count in repeated.items() if count > 1}
+        if not results_first:
+            conflicts.update(preview_conflicts)
         for row, identity in rows:
             key = _key(row.name)
             if identity in conflicts:
@@ -360,13 +365,15 @@ def placement_players(races: list[PlacementRace], corrections: dict[str, PlayerC
                 original = _key(row.original)
                 if aliases.get(original) == key and identity_for(original) == identity:
                     player.aliases.add(original)
+                    if results_first:
+                        player.inferred_races.add(race.number)
             player.results[race.number] = row
         for name in race.roster:
             key = _key(name)
             if not key:
                 continue
             identity = preview_identity_for(key)
-            if identity in conflicts:
+            if identity in conflicts or identity in preview_conflicts:
                 ambiguous[identity].add(race.number)
                 if not any(_key(row.name) == key for row, _ in rows):
                     player_for(f"uncertain:{race.number}:preview:{key}", name, uncertain=True).previews.add(race.number)
@@ -382,6 +389,8 @@ def placement_players(races: list[PlacementRace], corrections: dict[str, PlayerC
     completed = {race.number for race in races if race.complete}
     # A full board is stronger than a preview-only transcription. Keep the
     # preview roster visible while results are pending or incomplete.
+    if results_first and result_keys:
+        return [player for player in players.values() if player.results]
     return [player for player in players.values() if player.results or player.identity in corrections
             or player.previews - completed]
 
@@ -407,6 +416,8 @@ def change_player_name(
         return corrections, overlaps[0].name
     updated = corrections.copy()
     aliases = selected.aliases | {key}
+    if previous := corrections.get(identity):
+        aliases.add(_key(previous.name))
     for player in overlaps:
         aliases.update(player.aliases)
         updated.pop(player.identity, None)
