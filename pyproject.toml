@@ -21,3 +21,6 @@ mktracker = "mktracker.main:main"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/mktracker"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

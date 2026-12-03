@@ -56,9 +56,12 @@ Match start — posts the detected match settings along with a snapshot of the r
 
 ![Match start webhook embed](assets/images/webhook_matchstart.png)
 
-Race results — When the match is played in team mode, posts per-team placements, the race winner, and the point delta after every race:
+Race results — Team matches post the cumulative scores, the match leader or tie, and the number of races scored. Each update includes that race's result and placements below the match standings. Pending or unverified races are called out in the update.
 
-![Race result webhook embed](assets/images/webhook_raceresult.png)
+In Live View’s **Player Placements**, **Edit Team Tags** lets you set a
+display tag for each game color. Saved tags and player name edits appear in
+future race updates and on the final results table when the team or player
+can be identified.
 
 Match end — posts the final standings with the generated results table attached as an image:
 
@@ -85,6 +88,29 @@ display their names without artwork until dedicated icons are available.
 - **Live match view**: Watch your in-progress match update live in the history tab as each race finishes.
 - **Gemini integration (optional)**: A free Gemini API key can be used to drastically improve the detected names throughout the program.
 - **Platform support**: Windows has been tested. Launch instructions are included for macOS and Linux; capture and OCR setup still need verification on those platforms.
+
+Live View captures race results automatically. For a scrolling 24-player board,
+it keeps the early frames and waits through brief gaps in the display before
+finalizing the race. On colored team boards, the model can start reading while
+capture continues and during the wait for the board to close. The race webhook
+still uses the same frame selection and corroboration. A later incomplete read
+keeps the saved placements.
+
+In Match History, **Recorded team points** adds the points from races with
+corroborated finishing positions and team colors. Earlier points stay with the
+same team when a bot fills in or a player rejoins. The race count beside the
+total shows how much of the match is covered. **Score review needed** flags
+incomplete reads or uncertain roster changes. In the race detail, hover over a
+placement to see the original OCR reading and the number of supporting frames.
+The captured final standings remain available as shown by the game.
+
+When a complete 12-player set contains one verified 11-player race, the
+results table uses the normal 12-player awards for the 11 finishers and gives
+the identified missing player 1 point. Live View posts this adjustment as
+soon as it verifies the 11-player award pattern and identifies the missing
+player from the prior team roster. The final table checks this against the
+game’s final player scores and retains points the returning player earned
+before disconnecting.
 
 ## Prerequisites
 
@@ -278,6 +304,27 @@ seek bar to review it while analysis continues. Playback currently shows video
 only, without audio. No Gemini key is
 required, and video analysis does not send webhooks.
 
+Open **Recording Library…** in **Video Review** and choose **Add Folder…**
+to save one or more recording locations. The library remembers those folders
+between app launches and looks through their subfolders. Use **Refresh** to
+find newly added files, or double-click a recording to open it.
+Select recordings and choose **Analyze Selected** to process them one at a
+time. The batch reuses saved analysis and shows each recording's race-results
+coverage. The **Share status** column checks whether result boards, team
+assignments, and player identities have enough evidence to share the table.
+Select a recording for its race-by-race checks and double-click a race to
+open its footage. The library checks detected race counts and point totals
+against the rules and game score panels when visible. When the room size
+and race count can be established, **View Table** keeps all race points,
+including points earned by players absent from the game's final card.
+**Show score differences** compares the recorded race boards
+with verified game scores. Analysis retries flagged result windows
+automatically and checks suspiciously long intervals when the rules or game
+scores imply missing races.
+**Retry Gaps** revisits unresolved windows, including ones already tried.
+Saved corrections and corroborated result rows are preserved. **Stop Batch**
+cancels the remaining work. **Remove Folder** removes the location from the library.
+
 **Live View** contains capture-device controls, live match settings, and live
 tracking. **Video Review** contains the file player, analysis controls, and saved
 race timeline. Opening a recording never resets live match tracking, and changing
@@ -285,8 +332,45 @@ capture devices never clears the video timeline. Switching away from Video Revie
 pauses recorded playback; return and press Play to continue. A video passed on
 the command line opens directly in Video Review.
 
-The timeline groups confirmed laps, hits, and the finish beneath each detected
-race. Click an entry once to pause and jump to that moment; fall markers open
+Open **Player Placements** from either view to see each player’s results across
+the races tracked so far. Select a player and choose **Edit Name** to correct the
+displayed name. Later results with the same observed name or corrected spelling
+join that player’s row. A close spelling can also join an established row when
+the course preview or repeated scoreboard reads support the match. **≈** marks
+these inferred matches. Hover over the placement to see the original reading.
+If two separate rows represent the same player, edit one
+to the other’s name and confirm the combination. Players seen together stay on
+separate rows. Corrections are saved with the live match or recording and survive
+refreshing the OCR results. **DC?** indicates a possible disconnect or departure
+inferred from a full results board. A dash indicates an unavailable placement.
+**Total points** adds the player's points from complete 12- and 24-player
+results boards. Hover over the total to see how many races it includes.
+
+Corrected names also appear in the live match's results table in **Match History**.
+In **Video Review**, select **View Table** for standings sorted by **Total
+Points**. Video Review checks the recorded results for two-, three-, or
+four-team rules and uses the game’s team colours to group the players and
+add up each team’s points. Teams show a clan tag when the player names
+support one and use the team colour as the label otherwise. Supported tags
+appear beside the team total and are omitted from the matching player rows.
+The shareable table accounts for 984 points in a standard 12-player, 12-race
+set or 1,728 points in a 24-player, 12-race set. When the recording confirms
+a different race count, the budget follows that count. The game’s final
+score appears separately. When repeated cumulative scores and the recorded
+race awards agree, the table can recover missing points while showing how
+many complete race boards were actually available. Copied tables show the
+race count, the date when present in the recording's filename, and a
+MKWorld Tracker credit. Unresolved gaps are marked **Provisional**.
+If no team format can be confirmed, it shows individual
+standings. Use **Copy Table** to copy the image.
+
+The timeline groups confirmed laps, hits, the finish, and roster changes beneath
+each detected race. Click a roster change to jump to its scoreboard and see
+the evidence for a CPU takeover, substitute, or rejoin. A likely event uses
+corroborated names, team color, and cumulative points. Changes with weaker
+evidence are marked possible. Open **Player Placements** to see original
+race results and any saved name corrections.
+Click an entry once to pause and jump to that moment; fall markers open
 half a second early. Course preview timestamps
 mark the map/player-list screen, not the starting gun. Boundaries are sampled
 every half second. Player-name OCR is a draft and may be incomplete or wrong;
@@ -405,7 +489,12 @@ VODs, the local route read all 24 finish frames at the capture timing; the 11
 team or no-team race boards can use the local model first with complete roster
 evidence. Dark 24-player team boards without visible color bars continue to
 the existing results reader. Complete 12-player two-team final cards also use
-the local model.
+the local model. Live View can retry distinct final-card frames in the
+background for up to ten seconds after the first snapshot. The final card
+must contain every player row and agree with the displayed team totals.
+For a 12-player two-team card with a missing or inconsistent name, Live View
+can use the race results, team colors, and saved player names to verify who
+earned each score. If more than one assignment fits, it withholds the final post.
 No-team final cards use the dark model when every name agrees with a complete
 prior race roster; obscured or partial cards continue to the existing fallback. The
 Match History table-regeneration action also tries a roster-checked local model

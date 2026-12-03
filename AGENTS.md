@@ -85,6 +85,19 @@ paths; current source and this handoff take precedence over those descriptions.
   numerical equivalence tests compare these scores with OpenCV.
 - `src/mktracker/video_analysis.py`: recorded race boundaries and result-name
   analysis. `video_timeline.py`: cached race metadata, independent of playback.
+- `video_roster.py` derives Video Review roster changes from adjacent complete
+  boards and saved identity corrections. `video_roster_scores.py` scans only
+  changed scoreboard rows for repeated cumulative scores. Keep this evidence
+  separate from raw placements, final scores and Live View.
+  The Recording Library derives share status in `recording_quality.py`.
+  `video_result_checks.py` compares recorded rules and team scores, and
+  `video_result_recovery.py` retries bounded windows before adding evidence.
+  `video_final_standings.py` verifies final player scores on independent frames,
+  checks their sums against game team totals, and keeps the result separate
+  from race placements. `recording_score.py` builds the shareable table from
+  race awards and recovers missing points only when they reconcile with
+  verified cumulative scores. Preserve unavailable race placements and show
+  the game's final score separately.
 - `team_results.py`, `name_consensus.py`, `preview_roster.py`,
   `font_catalog.py`, `font_decoder.py`, `font_symbols.py` under `src/mktracker/detection/`:
   custom-room name reading, repeated-frame/preview corroboration and optional
@@ -155,6 +168,12 @@ files. This app can still run without checkpoints using its fallback readers.
 
 ## Validation
 
+For a standard 12-player room, a complete race awards 82 points across the
+field. A 24-player race awards 144 points. Twelve complete race boards
+therefore add up to 984 or 1,728 points respectively. The game can drop a
+disconnected player's points from its final standings. Retain the observed
+awards and use these budgets to check for missing race points.
+
 Install the test runner explicitly; pytest is not an application dependency:
 
 ```sh
@@ -169,8 +188,22 @@ uv run --with pytest python -m pytest tests/test_hud_position.py tests/test_vide
 
 The feature baseline was 229 passing tests. Counts are historical evidence,
 not a substitute for running current tests. Qt tests select offscreen mode.
-The broader suite includes optional local-font tests and older tests that need
-ignored `testdata/`; inspect skips/failures before claiming full-suite coverage.
+Run `uv run --with pytest python -m pytest -q -rs` for the full regression suite.
+Pytest collects `tests/` by default. Legacy course screenshots in ignored
+`testdata/trackselected/` run when present and report skips when absent. The
+suite also reports skips for tests that need local OCR checkpoints or the game font.
+
+Run the automatic Live View score recovery regressions from the repository root.
+
+```sh
+uv run --with pytest python -m pytest -q tests/test_automatic_score_recovery.py tests/test_live_local_pipeline.py tests/test_keyed_model_race_results.py tests/test_state_machine_persistence.py tests/test_team_scoring.py
+```
+
+The integration tests simulate a scrolling 24-player board, late incomplete
+results, and a three-race bot substitution and rejoin using deterministic OCR
+observations. Real-footage validation still needs a continuous disconnect and
+rejoin sequence with known team totals. Check both capture timings and roster
+changes when suitable 12- and 24-player footage is available.
 For OCR changes, run focused model and video-review tests and consult the
 private repository's model log for recording-separated evaluations. The
 November 2026 app OCR run had 193 passes and two legacy Tesseract name misses
