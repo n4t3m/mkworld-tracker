@@ -127,10 +127,13 @@ class RaceResultDetector:
                     grid = read_dark_grid_for_model(frame, starts, step=step,
                                                     rank_reader=dark_model,
                                                     rank_only=rank_only)
+                    if grid:
+                        self._set_dark_format(grid, step)
                     return grid
                 dark = read_dark_results(frame, starts, step=step)
                 if dark is not None and grid_rows >= 7:
-                    return add_highlighted_row(dark, frame)
+                    self._set_dark_format(add_highlighted_row(dark, frame), step)
+                    return dark
             if model_only:
                 return None
         elif model_only:
@@ -233,6 +236,13 @@ class RaceResultDetector:
     # ------------------------------------------------------------------
     # Binarisation strategies
     # ------------------------------------------------------------------
+
+    @staticmethod
+    def _set_dark_format(result: dict, wide_step: int | None) -> None:
+        if wide_step:
+            result["result_format"] = "team"
+        elif result.get("highlighted_rank_source") in ("grid", "ocr_confident"):
+            result["result_format"] = "individual"
 
     @staticmethod
     def _binarise_default(roi: np.ndarray) -> np.ndarray:

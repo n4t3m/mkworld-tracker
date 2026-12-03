@@ -41,6 +41,7 @@ def _load(name: str):
         "finish_good_0418_06.png",
         "finish_good_0418_07.png",
         "finish_good_bazaar.jpg",
+        "finish_good_bazaar_orange_background.jpg",
     ],
 )
 def test_detects_finish_screen(filename):
@@ -52,6 +53,7 @@ def test_detects_finish_screen(filename):
     [
         "bad_go.png",
         "bad_go_warm.png",
+        "bad_go_faraway_oasis.jpg",
         "bad_track_select.png",
         "bad_results.png",
         "bad_partial_finish.png",

@@ -52,7 +52,7 @@ def _name_key(name: str) -> str:
 
 def reconcile_final_rows(
     rows: list[tuple[int, int, str, int]], roster: list[str],
-    *, min_similarity: float = .78,
+    *, min_similarity: float = .78, fill_blank_name: bool = False,
 ) -> list[tuple[int, int, str, int]]:
     """Corroborate final-card names against players read in prior races.
 
@@ -96,7 +96,8 @@ def reconcile_final_rows(
                    and SequenceMatcher(None, observed, expected).ratio() >= .6
                    and "".join(c for c in observed if c.isdecimal()) ==
                        "".join(c for c in expected if c.isdecimal()))
-        if len(observed) >= 2 and (expected.startswith(observed) or clipped):
+        if (fill_blank_name and not rows[index][2].strip()
+                or len(observed) >= 2 and (expected.startswith(observed) or clipped)):
             matched[index] = candidate_index
     return [(column, row, candidates[matched[index]] if index in matched else name,
              score)
@@ -135,20 +136,24 @@ def read_final_standings(
         frame, teams=teams, player_count=player_count, reader=reader)]
 
 
+def final_card_layout(teams: str, player_count: int) -> str | None:
+    if teams == "No Teams":
+        return "no_teams_small" if player_count <= 12 else "no_teams_large"
+    if teams == "Two Teams":
+        return "two_teams_small" if player_count <= 12 else "two_teams_large"
+    if teams in ("Three Teams", "Four Teams"):
+        return teams.lower().replace(" ", "_")
+    return None
+
+
 @screen_reader
 def read_final_standings_rows(
-    frame: np.ndarray, *, teams: str, player_count: int, reader,
+    frame: np.ndarray, *, teams: str, player_count: int, reader, verify_team_totals: bool = True,
+    allow_missing_names: bool = False,
 ) -> list[tuple[int, int, str, int]]:
     """Return ``(column, row, name, score)`` for each readable card."""
-    if teams == "No Teams":
-        layout = "no_teams_small" if player_count <= 12 else "no_teams_large"
-    elif teams == "Two Teams":
-        layout = "two_teams_small" if player_count <= 12 else "two_teams_large"
-    elif teams == "Three Teams":
-        layout = "three_teams"
-    elif teams == "Four Teams":
-        layout = "four_teams"
-    else:
+    layout = final_card_layout(teams, player_count)
+    if layout is None:
         return []
     first, pitch, columns = _LAYOUTS[layout]
     image = (frame if frame.shape[:2] == (1080, 1920) else
@@ -192,6 +197,21 @@ def read_final_standings_rows(
                         confidence - name_predictions[index][1] >= .15):
                     name_predictions[index] = name, confidence
     if layout == "two_teams_small":
+        # A wide crop can isolate a single chevron or letter instead of the
+        # short name beside it. Tighten the crop around the start of the name.
+        truncated = [
+            index for index, ((name, _), (score, score_conf)) in
+            enumerate(zip(name_predictions, score_predictions))
+            if len(name.strip()) < 2 and score.strip().isdigit() and score_conf >= .6
+        ]
+        if truncated:
+            # Use the original contrast at this width so the name keeps its
+            # dark fill against the bright team bar.
+            narrow = [name_crops[index][6:-7, :175]
+                      for index in truncated]
+            for index, (name, confidence) in zip(truncated, reader.predict_crops(narrow)):
+                if len(name.strip()) >= 5 and confidence >= .70:
+                    name_predictions[index] = name, confidence
         # Short names can be overwhelmed by the chevron pattern in the wide
         # team cards. Use the score and confidence to limit retries to real
         # rows with weak name reads.
@@ -273,11 +293,14 @@ def read_final_standings_rows(
     ):
         name = name.strip()
         score = score.strip()
-        if (name and name_conf >= .55 and score.isdigit() and
-                score_conf >= .6 and 0 <= int(score) <= 999):
+        valid_name = bool(name and name_conf >= .55)
+        score_only = (allow_missing_names and verify_team_totals
+                      and layout in _TEAM_TOTAL_CROPS and score_conf >= .9)
+        if ((valid_name or score_only) and score.isdigit()
+                and score_conf >= .6 and 0 <= int(score) <= 999):
             results.append((index // per_column, index % per_column,
-                            name, int(score)))
-    if layout in _TEAM_TOTAL_CROPS and len(results) == player_count:
+                            name if valid_name else "", int(score)))
+    if verify_team_totals and layout in _TEAM_TOTAL_CROPS and len(results) == player_count:
         top, bottom, horizontal = _TEAM_TOTAL_CROPS[layout]
         header_shift = x_shift if layout == "two_teams_small" else 0
         totals = reader.predict_crops(

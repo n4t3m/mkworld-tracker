@@ -213,6 +213,16 @@ class MatchResultDetector:
         self.dark_model = dark_model
         self.color_model = color_model
 
+    @staticmethod
+    def has_two_team_points_panel(frame: np.ndarray, *, row_shift: float = 0) -> bool:
+        """Check both columns on the final two-team score panel."""
+        h, w = frame.shape[:2]
+        y1, y2 = int(h * (_BARS_Y1 + row_shift)), int(h * (_BARS_Y2 + row_shift))
+        left = frame[y1:y2, int(w * _LEFT_COL_X1):int(w * _LEFT_COL_X2)]
+        right = frame[y1:y2, int(w * _RIGHT_COL_X1):int(w * _RIGHT_COL_X2)]
+        return (MatchResultDetector._count_bars(left, _RED_HUE) >= 6
+                and MatchResultDetector._count_bars(right, _BLUE_HUE) >= 6)
+
     @screen_reader
     def detect(
         self,
@@ -221,6 +231,7 @@ class MatchResultDetector:
         teams: str = "No Teams",
         player_count: int = 12,
         model_only: bool = False,
+        allow_missing_names: bool = False,
     ) -> dict | None:
         """Attempt to read match results from *frame*.
 
@@ -231,7 +242,8 @@ class MatchResultDetector:
         reader = self.dark_model if teams == "No Teams" else self.color_model
         if reader is not None and not getattr(reader, "disabled", False):
             model_result = self._detect_with_model(
-                frame, teams=teams, player_count=player_count, reader=reader)
+                frame, teams=teams, player_count=player_count, reader=reader,
+                allow_missing_names=allow_missing_names)
             if model_result is not None:
                 return model_result
         if model_only:
@@ -249,27 +261,32 @@ class MatchResultDetector:
         return None
 
     def _detect_with_model(self, frame: np.ndarray, *, teams: str,
-                           player_count: int, reader) -> dict | None:
+                           player_count: int, reader, allow_missing_names: bool = False) -> dict | None:
         """Use game-layout crops after the existing non-OCR readiness checks."""
         if not self._has_result_banner(frame, teams=teams):
             return None
         h, w = frame.shape[:2]
+        require_complete_card = False
         if teams == "Two Teams" and player_count <= 12:
             y1, y2 = int(h * _BARS_Y1), int(h * _BARS_Y2)
             left = frame[y1:y2, int(w * _LEFT_COL_X1):int(w * _LEFT_COL_X2)]
             right = frame[y1:y2, int(w * _RIGHT_COL_X1):int(w * _RIGHT_COL_X2)]
             per_team = max(player_count // 2, 1)
-            if (self._count_bars(left, _RED_HUE) < per_team or
-                    self._count_bars(right, _BLUE_HUE) < per_team):
-                return None
+            # The winning team's background can make adjacent bars look
+            # like one region. In that case require every row and the
+            # independently read team totals before accepting this card.
+            require_complete_card = (self._count_bars(left, _RED_HUE) < per_team
+                                     or self._count_bars(right, _BLUE_HUE) < per_team)
         elif teams in ("Three Teams", "Four Teams", "Two Teams"):
             y1 = _MT_LAYOUTS[3]["y1"] if teams == "Three Teams" else _MT_LAYOUTS[4]["y1"]
             if not self._multi_team_bars_ready(frame[int(h * y1):int(h * _MT_BARS_Y2), :]):
                 return None
         from mktracker.detection.match_results_model import read_final_standings_rows
         rows = read_final_standings_rows(
-            frame, teams=teams, player_count=player_count, reader=reader)
-        if len(rows) < max(3, (player_count * 3 + 3) // 4):
+            frame, teams=teams, player_count=player_count, reader=reader,
+            allow_missing_names=allow_missing_names)
+        minimum_rows = player_count if require_complete_card else max(3, (player_count * 3 + 3) // 4)
+        if len(rows) < minimum_rows:
             return None
         return {"results": [(name, score) for _, _, name, score in rows],
                 "model_rows": rows}
@@ -352,9 +369,9 @@ class MatchResultDetector:
         left_results = self._read_no_teams_column(left_col, text_skip=_NT24_TEXT_SKIP_X)
         right_results = self._read_no_teams_column(right_col, text_skip=_NT24_TEXT_SKIP_X)
 
-        # Left column holds players 1–(player_count//2), right holds the rest.
-        per_col = player_count // 2
-        all_results = left_results[:per_col] + right_results[:per_col]
+        # Odd room sizes place the extra player in the left column.
+        left_count = (player_count + 1) // 2
+        all_results = left_results[:left_count] + right_results[:player_count - left_count]
         return {"results": all_results}
 
     # ------------------------------------------------------------------

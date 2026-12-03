@@ -211,10 +211,13 @@ def read_team_results(frame: np.ndarray) -> dict | None:
     confidences = {}
     glyph_reviews = {}
     row_centers = {}
+    team_colors = {}
     for i, (name, confidence) in enumerate(names):
         rank = first + indices[i] if support >= 2 else parsed[i]
         if rank is not None and 1 <= rank <= 24:
             row_centers[rank] = (bands[i][0] + bands[i][1]) // 2
+            if color := _band_team_color(frame, bands[i], shift):
+                team_colors[rank] = color
         if rank is None or not 1 <= rank <= 24 or len(name) < 2 or confidence < 25:
             continue
         # Preserve Unicode and legitimate punctuation; strip only border debris.
@@ -229,7 +232,7 @@ def read_team_results(frame: np.ndarray) -> dict | None:
     plus_rows = _plus_rows(frame, bands, shift)
     return {"type": "race" if plus_rows >= 2 else "overall", "results": results,
             "confidences": confidences, "glyph_reviews": glyph_reviews,
-            "row_centers": row_centers}
+            "row_centers": row_centers, "team_colors": team_colors, "result_format": "team"}
 
 
 def read_team_grid_for_model(frame: np.ndarray, bands: list[tuple[int, int]] | None = None,
@@ -312,7 +315,7 @@ def read_team_grid_for_model(frame: np.ndarray, bands: list[tuple[int, int]] | N
                 precomputed[rank] = model_names[i]
     if len(centers) < 3:
         return None
-    result = {"type": "race", "results": [], "row_centers": centers,
+    result = {"type": "race", "results": [], "row_centers": centers, "result_format": "team",
             # Include the left edge of the clan tag. At .689 the italic L/V
             # starts outside the crop on native 1080p colored result rows.
             "name_crop_x": (.68 + shift, .89 + shift),

@@ -18,6 +18,8 @@ _CENTER_ROI = (0.15, 0.33, 0.82, 0.58)
 _HUE_LOW, _HUE_HIGH = 15, 35
 _SAT_MIN = 150
 _VAL_MIN = 180
+_BRIGHT_FILL_VAL_MIN = 225
+_WARM_SCENE_RATIO_MAX = 0.45
 
 # Orange pixel ratio bounds — the full text sits in a narrow band;
 # partial animations (overlapping letters) push the ratio above the max.
@@ -38,6 +40,12 @@ _RED_HUE_LOW, _RED_HUE_HIGH = 0, 10
 _RED_SAT_MIN = 100
 _RED_VAL_MIN = 100
 _RED_RATIO_MIN = 0.08
+# The red outline of FINISH! reaches at least one outer quarter of the ROI.
+# Require red adjacent to the yellow lettering so warm scenery does not give
+# a narrow GO! banner the same apparent width.
+_OUTER_OUTLINE_MIN = 0.01
+_OUTLINE_SAT_MIN = 170
+_OUTLINE_VAL_MIN = 140
 
 # Horizontal spread check: FINISH! spans ~7 characters while GO! spans ~3.
 # Split the ROI into finer strips and require a minimum number of contiguous
@@ -95,7 +103,22 @@ class RaceFinishDetector:
         )
 
         ratio = float(np.count_nonzero(mask)) / mask.size
-        if not (_PIXEL_RATIO_MIN <= ratio <= _PIXEL_RATIO_MAX):
+        if self._matches_banner(hsv, mask, ratio):
+            return True
+        if not _PIXEL_RATIO_MIN <= ratio <= _WARM_SCENE_RATIO_MAX:
+            return False
+
+        # Bright letter fill persists when orange sand or walls bleed into
+        # the surrounding strips. Check the same word geometry on that fill
+        # and require an adjacent red outline at both ends of the banner.
+        bright_fill = cv2.bitwise_and(mask, cv2.inRange(hsv[:, :, 2], _BRIGHT_FILL_VAL_MIN, 255))
+        bright_ratio = float(np.count_nonzero(bright_fill)) / bright_fill.size
+        return self._matches_banner(hsv, bright_fill, bright_ratio, require_both_ends=True)
+
+    @staticmethod
+    def _matches_banner(hsv: np.ndarray, mask: np.ndarray, ratio: float,
+                        *, require_both_ends: bool = False) -> bool:
+        if not _PIXEL_RATIO_MIN <= ratio <= _PIXEL_RATIO_MAX:
             return False
 
         # Verify the orange is spread across most of the text width.
@@ -164,4 +187,18 @@ class RaceFinishDetector:
             np.array([_RED_HUE_HIGH, 255, 255]),
         )
         red_ratio = float(np.count_nonzero(red_mask)) / red_mask.size
-        return red_ratio >= _RED_RATIO_MIN
+        if red_ratio < _RED_RATIO_MIN:
+            return False
+        kernel_size = max(3, round(mask.shape[1] / 100)) | 1
+        saturated_red = cv2.inRange(
+            hsv, (_RED_HUE_LOW, _OUTLINE_SAT_MIN, _OUTLINE_VAL_MIN), (_RED_HUE_HIGH, 255, 255),
+        )
+        letter_outline = cv2.bitwise_and(
+            saturated_red, cv2.dilate(mask, np.ones((kernel_size, kernel_size), dtype=np.uint8)),
+        )
+        quarter = mask.shape[1] // 4
+        outlines = [np.count_nonzero(edge) / edge.size for edge in (
+            letter_outline[:, :quarter], letter_outline[:, -quarter:],
+        )]
+        coverage = min(outlines) if require_both_ends else max(outlines)
+        return coverage >= _OUTER_OUTLINE_MIN

@@ -51,14 +51,14 @@ class PlacementConsensus:
     def _can_alias(self, a: str, b: str) -> bool:
         return similar_names(a, b) and frozenset((a, b)) not in self._cooccurring
 
-    def add(self, result: dict, *, frame_id=None) -> None:
+    def add(self, result: dict, *, frame_id=None) -> bool:
         if result.get("type", "race") != "race":
-            return
+            return False
         if frame_id is None:
             self._sequence += 1
             frame_id = ("observation", self._sequence)
         if frame_id in self._seen_frames:
-            return
+            return False
         self._seen_frames.add(frame_id)
         rows = result.get("results", [])
         ranks = [r for r, _ in rows]
@@ -89,6 +89,7 @@ class PlacementConsensus:
                 candidate.uncertain_frames.add(frame_id)
             if confidence > candidate.best_confidence:
                 candidate.text, candidate.best_confidence = name, confidence
+        return True
 
     def _ranked(self):
         ranked = {}
@@ -126,13 +127,15 @@ class PlacementConsensus:
         _, selected = self._resolve()
         return [[rank, group[2].text] for rank, group in sorted(selected.items())]
 
-    def evidence(self) -> dict[str, dict]:
+    def evidence(self, *, include_spellings: bool = False) -> dict[str, dict]:
         ranked, selected = self._resolve()
         evidence = {}
         for rank, (groups, total) in ranked.items():
             group = selected.get(rank)
             if group is None:
                 evidence[str(rank)] = {"status": "conflict", "frames": 0, "agreement": 0}
+                if include_spellings:
+                    evidence[str(rank)]["spellings"] = [group[2].text for group in groups[:6]]
                 continue
             score, key, candidate, frames = group
             agreement = score / total if total else 0
@@ -152,4 +155,8 @@ class PlacementConsensus:
                 "preview_checked": bool(self._roster), "preview_match": preview_match,
                 "glyph_review": glyph_unresolved,
             }
+            if include_spellings:
+                candidates = sorted(self._votes[rank].values(), key=lambda item: item.weight, reverse=True)
+                evidence[str(rank)]["spellings"] = [item.text for item in candidates[:6]]
+                evidence[str(rank)]["spelling_frames"] = len(candidate.frames - candidate.uncertain_frames)
         return evidence

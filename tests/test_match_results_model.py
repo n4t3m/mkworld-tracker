@@ -31,6 +31,30 @@ def test_final_name_does_not_fill_clipped_numeric_identity():
     assert reconcile_final_rows(rows, ["Player12", "Other"]) == rows
 
 
+def test_blank_final_name_requires_a_unique_remaining_roster_member():
+    rows = [(0, 0, "", 95), (0, 1, "Keiran", 66), (1, 0, "Azusa", 74)]
+    roster = ["Astral", "Keiran", "Azusa"]
+    filled = reconcile_final_rows(rows, roster, fill_blank_name=True)
+    assert filled[0] == (0, 0, "Astral", 95)
+    ambiguous = [rows[0], (0, 1, "", 66), rows[2]]
+    assert reconcile_final_rows(ambiguous, roster, fill_blank_name=True) == ambiguous
+
+
+@pytest.mark.parametrize("rows_read, accepted", [(11, False), (12, True), (0, False)])
+def test_merged_team_bars_need_a_complete_verified_model_card(monkeypatch, rows_read, accepted):
+    from mktracker.detection import match_results_model
+
+    detector = MatchResultDetector(color_model=object())
+    monkeypatch.setattr(detector, "_has_result_banner", lambda *_args, **_kwargs: True)
+    monkeypatch.setattr(detector, "_count_bars", lambda *_args: 1)
+    rows = [(index // 6, index % 6, f"Player {index}", 100 - index)
+            for index in range(rows_read)]
+    monkeypatch.setattr(match_results_model, "read_final_standings_rows", lambda *_args, **_kwargs: rows)
+    result = detector.detect(np.zeros((1080, 1920, 3), dtype=np.uint8),
+                             teams="Two Teams", player_count=12, model_only=True)
+    assert (result is not None) is accepted
+
+
 @pytest.fixture(scope="module")
 def detector():
     if not (NameModelReader.available() and NameModelReader.color_available()):
