@@ -351,10 +351,51 @@ def test_save_overwrites_existing(tmp_path: Path):
 
 
 def test_save_atomic_no_tmp_left_behind(tmp_path: Path):
-    """The atomic-rename pattern should leave no .json.tmp turd behind."""
     _full_record().save(tmp_path)
     leftovers = list(tmp_path.glob("*.tmp"))
     assert leftovers == []
+
+
+def test_overlapping_saves_use_separate_temporary_files(tmp_path, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+
+    first = _full_record()
+    second = _full_record()
+    second.completed_at = "2026-04-06T13:00:00"
+    replace = Path.replace
+    writers = Barrier(2, timeout=5)
+
+    def replace_together(source, target):
+        writers.wait()
+        return replace(source, target)
+
+    monkeypatch.setattr(Path, "replace", replace_together)
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        saves = [executor.submit(record.save, tmp_path) for record in (first, second)]
+        assert [save.result() for save in saves] == [tmp_path / MATCH_FILE] * 2
+    assert MatchRecord.load(tmp_path) in (first, second)
+    assert list(tmp_path.iterdir()) == [tmp_path / MATCH_FILE]
+
+
+def test_failed_replacement_retries_and_keeps_previous_match(tmp_path, monkeypatch):
+    original = _full_record()
+    original.save(tmp_path)
+    updated = _full_record()
+    updated.completed_at = "2026-04-06T13:00:00"
+    attempts = []
+
+    def locked(source, target):
+        attempts.append(source)
+        raise PermissionError("Destination occupied")
+
+    monkeypatch.setattr(Path, "replace", locked)
+    monkeypatch.setattr("mktracker.json_storage.time.sleep", lambda _: None)
+    with pytest.raises(PermissionError):
+        updated.save(tmp_path)
+    assert len(attempts) == 6
+    assert MatchRecord.load(tmp_path) == original
+    assert list(tmp_path.iterdir()) == [tmp_path / MATCH_FILE]
 
 
 def test_save_load_round_trip(tmp_path: Path):
@@ -441,7 +482,8 @@ def test_list_matches_orders_newest_first(tmp_path: Path):
     ]
 
 
-def test_list_matches_skips_corrupt_records(tmp_path: Path, caplog):
+@pytest.mark.parametrize("bad_json", ["garbage", "[]", '{"version": null}'])
+def test_list_matches_skips_corrupt_records(tmp_path: Path, caplog, bad_json):
     """A bad match.json shouldn't take down the whole listing."""
     good = tmp_path / "20260301_120000"
     good.mkdir()
@@ -451,7 +493,7 @@ def test_list_matches_skips_corrupt_records(tmp_path: Path, caplog):
 
     bad = tmp_path / "20260201_120000"
     bad.mkdir()
-    (bad / MATCH_FILE).write_text("garbage", encoding="utf-8")
+    (bad / MATCH_FILE).write_text(bad_json, encoding="utf-8")
 
     with caplog.at_level("WARNING"):
         matches = list_matches(tmp_path)

@@ -3,7 +3,7 @@
 Replicates the visual style of https://gb2.hlorenzi.com/table
 (the ``drawTableDefault`` renderer in table.js) without requiring a browser.
 
-Fonts (Roboto variable + RubikMonoOne) are downloaded from the google/fonts
+Fonts (Roboto and Noto Sans JP) are downloaded from the google/fonts
 GitHub repo on first use and cached in ``src/mktracker/assets/fonts/``.
 """
 from __future__ import annotations
@@ -13,27 +13,27 @@ import io
 import math
 import urllib.request
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import date, datetime
+from functools import lru_cache
 from pathlib import Path
 
+from fontTools.ttLib import TTFont, TTLibError
 from PIL import Image, ImageDraw, ImageFont
 
-from .match_record import MatchRecord
+from .match_record import FinalStandings, MatchRecord
+from .team_scoring import name_without_team_tag
 
 # ---------------------------------------------------------------------------
 # Font management
 # ---------------------------------------------------------------------------
 
 _FONTS_DIR = Path(__file__).parent / "assets" / "fonts"
+_TAG_AND_SCORE_WEIGHT = 600
 
 _FONT_SOURCES: dict[str, str] = {
     "Roboto-variable.ttf": (
         "https://github.com/google/fonts/raw/main/ofl/roboto/"
         "Roboto%5Bwdth%2Cwght%5D.ttf"
-    ),
-    "RubikMonoOne-Regular.ttf": (
-        "https://github.com/google/fonts/raw/main/ofl/rubikmonoone/"
-        "RubikMonoOne-Regular.ttf"
     ),
     "NotoSansJP-variable.ttf": (
         "https://github.com/google/fonts/raw/main/ofl/notosansjp/"
@@ -58,29 +58,30 @@ def _ensure_font(filename: str) -> Path:
     return dest
 
 
-def _bold(roboto: Path, size: float) -> ImageFont.FreeTypeFont:
+def _roboto(roboto: Path | None, size: float, weight: int = 900) -> ImageFont.FreeTypeFont:
+    if roboto is None:
+        return ImageFont.load_default(size=max(1, round(size)))
     font = ImageFont.truetype(str(roboto), size=max(1, round(size)))
     try:
-        font.set_variation_by_axes([900, 100])  # wght=900 (black), wdth=100 (normal)
+        font.set_variation_by_axes([weight, 100])
     except Exception:
         pass
     return font
 
 
-def _mono(rubik: Path, size: float) -> ImageFont.FreeTypeFont:
-    return ImageFont.truetype(str(rubik), size=max(1, round(size)))
-
-
-def _bold_fit(roboto: Path, text: str, max_width: float, ideal_size: float) -> ImageFont.FreeTypeFont:
-    """Return the largest bold font that renders *text* within *max_width*."""
+def _fit_name(
+    roboto: Path | None, text: str, max_width: float, ideal_size: float, *,
+    noto_jp: Path | None = None, weight: int = 900,
+) -> ImageFont.FreeTypeFont:
+    """Return the largest font that renders *text* within *max_width*."""
     size = ideal_size
     while size >= 6:
-        font = _bold(roboto, size)
+        font = _name_font(roboto, noto_jp, text, size, weight=weight)
         w = font.getlength(text)
         if w <= max_width:
             return font
         size -= 1
-    return _bold(roboto, 6)
+    return _name_font(roboto, noto_jp, text, 6, weight=weight)
 
 
 def _needs_cjk(text: str) -> bool:
@@ -94,17 +95,31 @@ def _needs_cjk(text: str) -> bool:
     return False
 
 
+@lru_cache(maxsize=4)
+def _font_codepoints(path: Path) -> frozenset[int]:
+    try:
+        with TTFont(path, lazy=True) as font:
+            return frozenset(font.getBestCmap() or {})
+    except (OSError, TTLibError):
+        return frozenset()
+
+
 def _name_font(
-    roboto: Path, noto_jp: Path, text: str, size: float
+    roboto: Path | None, noto_jp: Path | None, text: str, size: float, *, weight: int = 900,
 ) -> ImageFont.FreeTypeFont:
-    if _needs_cjk(text):
+    supports_name = False
+    if noto_jp is not None and not text.isascii():
+        codepoints = {ord(character) for character in text}
+        primary = _font_codepoints(roboto) if roboto is not None else frozenset()
+        supports_name = not codepoints <= primary and codepoints <= _font_codepoints(noto_jp)
+    if noto_jp is not None and (_needs_cjk(text) or supports_name):
         font = ImageFont.truetype(str(noto_jp), size=max(1, round(size)))
         try:
-            font.set_variation_by_axes([700])  # wght=700 bold
+            font.set_variation_by_axes([min(weight, 700)])
         except Exception:
             pass
         return font
-    return _bold(roboto, size)
+    return _roboto(roboto, size, weight)
 
 
 # ---------------------------------------------------------------------------
@@ -116,6 +131,7 @@ class _Clan:
     tag: str | None
     players: list[dict]  # {name: str, total_score: int, ranking: int}
     penalty: int = 0
+    color: str | None = None
     hue: float = 0.0
     saturation: float = 0.0
     y: float = 0.0
@@ -181,8 +197,8 @@ def _blend(
 # Data extraction
 # ---------------------------------------------------------------------------
 
-def _build_clans(record: MatchRecord) -> list[_Clan]:
-    fs = record.final_standings
+def _build_clans(source: FinalStandings | MatchRecord | None) -> list[_Clan]:
+    fs = source.final_standings if isinstance(source, MatchRecord) else source
     if fs is None:
         return []
 
@@ -190,8 +206,9 @@ def _build_clans(record: MatchRecord) -> list[_Clan]:
         return [
             _Clan(
                 tag=t.tag or t.name or "?",
+                color=t.color,
                 players=[
-                    {"name": p.name, "total_score": p.score or 0}
+                    {"name": name_without_team_tag(p.name, t.tag), "total_score": p.score or 0}
                     for p in t.players
                     if p.score is not None
                 ],
@@ -259,9 +276,31 @@ def _draw_dots(
 # Public API
 # ---------------------------------------------------------------------------
 
+def format_table_date(value: date) -> str:
+    months = ("Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec")
+    return f"{value.day} {months[value.month - 1]} {value.year}"
+
+
 def generate_table(record: MatchRecord) -> bytes:
     """Render a Lorenzi-style match result table and return PNG bytes."""
-    clans = _build_clans(record)
+    date = datetime.fromisoformat(record.started_at) if isinstance(record.started_at, str) else record.started_at
+    date = date or datetime.now()
+    header = [format_table_date(date)]
+    players = (record.final_standings.players if record.final_standings and record.final_standings.players
+               else record.races[0].players if record.races else [])
+    if players:
+        teams = record.final_standings.teams if record.final_standings else None
+        count = f"{len(players)} players"
+        header.append(f"{len(teams)} teams · {count}" if teams and len(teams) > 1 else count)
+    return render_standings_table(record.final_standings, "   —   ".join(header), record.match_id)
+
+
+def render_standings_table(
+    standings: FinalStandings | None, header: str, seed: str, *,
+    local_fonts_only: bool = False, points_heading: str = "", header_detail: str = "", credit: str = "",
+) -> bytes:
+    """Render standings with the supplied caption and stable color seed."""
+    clans = _build_clans(standings)
     if not clans:
         raise ValueError("No final standings in record — cannot generate table.")
 
@@ -274,9 +313,12 @@ def generate_table(record: MatchRecord) -> bytes:
 
     # Colours — pass match_id as seed so no-tag clans still get vibrant hues
     used_hashes: list[int] = []
+    team_hues = {"red": .99, "blue": .58, "yellow": .14, "green": .35}
     for clan in clans:
-        h, s, _ = _clan_hsv(clan.tag, used_hashes, seed=record.match_id)
-        clan.hue, clan.saturation = h, s
+        if clan.color in team_hues:
+            clan.hue, clan.saturation = team_hues[clan.color], .75
+        else:
+            clan.hue, clan.saturation, _ = _clan_hsv(clan.tag, used_hashes, seed=seed)
 
     # Global player rankings
     all_players = [p for c in clans for p in c.players]
@@ -298,6 +340,7 @@ def generate_table(record: MatchRecord) -> bytes:
     # ------------------------------------------------------------------
     STANDARD_H    = 520.0
     HEADER_H      = STANDARD_H / 13     # ≈ 40
+    detail_height = 22 if header_detail else 0
     CLAN_MARGIN_H = HEADER_H / 2        # ≈ 20
     PLAYER_H      = STANDARD_H / 14     # ≈ 37
 
@@ -306,7 +349,8 @@ def generate_table(record: MatchRecord) -> bytes:
 
     TOTAL_W    = 860
     DIVIDER_H  = int(PLAYER_H * 0.5) if len(clans) > 1 else 0  # gap between teams
-    TOTAL_H    = int(STANDARD_H + max(0, row_num + penalty_rows - 12) * PLAYER_H
+    column_header_height = 26 if points_heading else 0
+    TOTAL_H    = int(STANDARD_H + detail_height + column_header_height + max(0, row_num + penalty_rows - 12) * PLAYER_H
                      + DIVIDER_H * max(0, len(clans) - 1))
 
     single_clan      = len(clans) == 1
@@ -358,11 +402,11 @@ def generate_table(record: MatchRecord) -> bytes:
 
     total_ph = sum(c.h for c in clans)
     gap_total = DIVIDER_H * max(0, len(clans) - 1)
-    extra    = (TOTAL_H - HEADER_H - total_ph - gap_total) / len(clans)
+    extra    = (TOTAL_H - HEADER_H - detail_height - column_header_height - total_ph - gap_total) / len(clans)
     for clan in clans:
         clan.h += extra
 
-    cy = HEADER_H
+    cy = HEADER_H + detail_height + column_header_height
     for i, clan in enumerate(clans):
         if i > 0:
             cy += DIVIDER_H
@@ -373,9 +417,14 @@ def generate_table(record: MatchRecord) -> bytes:
     # ------------------------------------------------------------------
     # Fonts
     # ------------------------------------------------------------------
-    roboto   = _ensure_font("Roboto-variable.ttf")
-    rubik    = _ensure_font("RubikMonoOne-Regular.ttf")
-    noto_jp  = _ensure_font("NotoSansJP-variable.ttf")
+    def font_path(name):
+        if not local_fonts_only:
+            return _ensure_font(name)
+        path = _FONTS_DIR / name
+        return path if path.is_file() else None
+
+    roboto = font_path("Roboto-variable.ttf")
+    noto_jp = font_path("NotoSansJP-variable.ttf")
 
     # ------------------------------------------------------------------
     # Draw (pure RGB — all colours pre-computed, no alpha compositing)
@@ -383,29 +432,23 @@ def generate_table(record: MatchRecord) -> bytes:
     img  = Image.new("RGB", (TOTAL_W, TOTAL_H), (0, 0, 0))
     draw = ImageDraw.Draw(img)
 
-    # Header — use match start time if available, otherwise today
-    _raw_date = record.started_at
-    if isinstance(_raw_date, str):
-        _raw_date = datetime.fromisoformat(_raw_date)
-    date = _raw_date if _raw_date else datetime.now()
-    months   = ["Jan","Feb","Mar","Apr","May","Jun","Jul","Aug","Sep","Oct","Nov","Dec"]
-    date_str = f"{date.day} {months[date.month - 1]} {date.year}"
-
-    header_parts = [date_str]
-    player_count = len(record.races[0].players) if record.races and record.races[0].players else None
-    team_count = len(clans) if not single_clan else None
-    if team_count is not None and player_count is not None:
-        header_parts.append(f"{team_count} teams \u00b7 {player_count} players")
-    elif player_count is not None:
-        header_parts.append(f"{player_count} players")
-    header_text = "   \u2014   ".join(header_parts)
-
     draw.text(
-        (TOTAL_W / 2, HEADER_H / 2), header_text,
+        (TOTAL_W / 2, HEADER_H / 2), header,
         fill=(255, 255, 255),
-        font=_bold(roboto, HEADER_H * 0.65),
+        font=_roboto(roboto, HEADER_H * 0.65),
         anchor="mm",
     )
+    if credit:
+        draw.text((TOTAL_W - 16, HEADER_H / 2), credit,
+                  fill=(174, 174, 174), font=_roboto(roboto, 15), anchor="rm")
+    if header_detail:
+        draw.text((TOTAL_W / 2, HEADER_H + detail_height / 2), header_detail,
+                  fill=(200, 200, 200), font=_roboto(roboto, 15), anchor="mm")
+    if points_heading:
+        draw.text(
+            (PLAYER_X + PSCORE_X, HEADER_H + detail_height + column_header_height / 2), points_heading,
+            fill=(255, 255, 255), font=_roboto(roboto, 16), anchor="mm",
+        )
 
     for clan in clans:
         bg_rgb  = _hsv2rgb(clan.hue, clan.saturation, 0.72)
@@ -429,7 +472,8 @@ def generate_table(record: MatchRecord) -> bytes:
             draw.text(
                 (CLAN_SCORE_X, mid_y), str(clan.score),
                 fill=(0, 0, 0),
-                font=_mono(rubik, score_sz),
+                font=_fit_name(roboto, str(clan.score), CLAN_SCORE_W * .9, score_sz,
+                               weight=_TAG_AND_SCORE_WEIGHT),
                 anchor="mm",
             )
 
@@ -438,7 +482,8 @@ def generate_table(record: MatchRecord) -> bytes:
                     draw.text(
                         (CLAN_NAME_X, mid_y), clan.tag,
                         fill=(0, 0, 0),
-                        font=_bold_fit(roboto, clan.tag, CLAN_NAME_W * 0.9, score_sz),
+                        font=_fit_name(roboto, clan.tag, CLAN_NAME_W * .9, score_sz,
+                                       noto_jp=noto_jp, weight=_TAG_AND_SCORE_WEIGHT),
                         anchor="mm",
                     )
                 if show_clan_ranks:
@@ -447,7 +492,7 @@ def generate_table(record: MatchRecord) -> bytes:
                     draw.text(
                         (CLAN_RANK_X, mid_y), rs,
                         fill=(0, 0, 0),
-                        font=_bold(roboto, PLAYER_H * 0.95 * 0.6),
+                        font=_roboto(roboto, PLAYER_H * 0.95 * 0.6),
                         anchor="mm",
                     )
 
@@ -474,7 +519,7 @@ def generate_table(record: MatchRecord) -> bytes:
             draw.text(
                 (PLAYER_X + PSCORE_X, row_mid), str(player["total_score"]),
                 fill=(0, 0, 0),
-                font=_mono(rubik, PLAYER_H * 0.65),
+                font=_roboto(roboto, PLAYER_H * 0.65, weight=_TAG_AND_SCORE_WEIGHT),
                 anchor="mm",
             )
 
@@ -483,7 +528,7 @@ def generate_table(record: MatchRecord) -> bytes:
             draw.text(
                 (PLAYER_X + PRANK_X, row_mid), rs,
                 fill=(0, 0, 0),
-                font=_bold(roboto, PLAYER_H * 0.65 * 0.6),
+                font=_roboto(roboto, PLAYER_H * 0.65 * 0.6),
                 anchor="mm",
             )
 
@@ -497,7 +542,7 @@ def generate_table(record: MatchRecord) -> bytes:
                  (int(PLAYER_X + PLAYER_W - 30), int(row_y + PLAYER_H - 5))],
                 radius=5, fill=row_bg,
             )
-            pf = _bold(roboto, PLAYER_H * 0.45)
+            pf = _roboto(roboto, PLAYER_H * 0.45)
             draw.text((PLAYER_X + PNAME_X,  row_mid), "Penalty", fill=(0,0,0), font=pf, anchor="mm")
             draw.text((PLAYER_X + PSCORE_X, row_mid), str(clan.penalty), fill=(0,0,0), font=pf, anchor="mm")
 
@@ -512,7 +557,7 @@ def generate_table(record: MatchRecord) -> bytes:
         draw.text(
             (CLAN_SCORE_X, mid_y), f"+{diff}",
             fill=(255, 255, 255),
-            font=_bold(roboto, PLAYER_H * 0.65),
+            font=_roboto(roboto, PLAYER_H * 0.65),
             anchor="mm",
         )
 

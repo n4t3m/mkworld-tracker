@@ -324,6 +324,20 @@ def test_race_team_scores_returns_none_for_ffa_match():
     assert race_team_scores(race, _settings(teams="No Teams")) is None
 
 
+def test_race_team_tag_fallback_keeps_all_points_for_casing_variants():
+    race = _two_team_race_12p(red_points=45, blue_points=37)
+    race.teams = None
+    for row in race.placements:
+        if row.place % 2:
+            prefix = "RED" if row.place % 3 else "Red"
+        else:
+            prefix = "BLU"
+        row.name = f"{prefix} {row.name}"
+    assert dict(race_team_scores(race, _settings())) == {"RED": 45, "BLU": 37}
+    race.placements[0].name = "Different R1"
+    assert race_team_scores(race, _settings()) is None
+
+
 def test_race_player_count_prefers_team_partition():
     """Falls back to placements when teams aren't populated."""
     race_with_teams = _two_team_race_12p(red_points=1, blue_points=1)

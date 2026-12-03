@@ -21,6 +21,8 @@ import logging
 from pathlib import Path
 from typing import Any
 
+from mktracker.json_storage import write_json
+
 logger = logging.getLogger(__name__)
 
 SCHEMA_VERSION = 1
@@ -57,6 +59,7 @@ class TeamGroup:
     winner: bool | None
     players: list[PlayerPlacement]
     tag: str | None = None  # Clan tag prefix stripped from player names by Gemini
+    color: str | None = None  # Directly observed game team color, where available.
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -65,6 +68,7 @@ class TeamGroup:
             "points": self.points,
             "winner": self.winner,
             "players": [p.to_dict() for p in self.players],
+            **({"color": self.color} if self.color else {}),
         }
 
     @classmethod
@@ -72,10 +76,17 @@ class TeamGroup:
         return cls(
             name=data.get("name"),
             tag=data.get("tag"),
+            color=data.get("color"),
             points=data.get("points"),
             winner=data.get("winner"),
             players=[PlayerPlacement.from_dict(p) for p in data.get("players", [])],
         )
+
+
+@dataclasses.dataclass(frozen=True)
+class RaceDisconnect:
+    name: str
+    color: str
 
 
 @dataclasses.dataclass
@@ -88,6 +99,38 @@ class RaceRecord:
     mode: str | None = None
     placements: list[PlayerPlacement] = dataclasses.field(default_factory=list)
     teams: list[TeamGroup] | None = None
+    expected_players: int | None = None
+    result_evidence: dict[str, dict] = dataclasses.field(default_factory=dict)
+    disconnect: RaceDisconnect | None = None
+
+    def accepts_result(self, candidate: RaceRecord) -> bool:
+        """Keep rank coverage and team evidence when a later read arrives."""
+        ranks = {row.place for row in candidate.placements if row.name.strip()}
+        if (not ranks or len(ranks) != len(candidate.placements)
+                or not ranks <= set(range(1, 25))):
+            return False
+        if not {row.place for row in self.placements} <= ranks:
+            return False
+        if (self.disconnect and candidate.disconnect is None
+                and len(ranks) < (self.expected_players or 12)):
+            return False
+        if len({row.name.casefold() for row in candidate.placements}) < len(
+            {row.name.casefold() for row in self.placements}
+        ):
+            return False
+        if self.teams and len(self.teams) > 1:
+            assigned = {row.place: team.color for team in candidate.teams or [] for row in team.players}
+            if not candidate.teams or len(candidate.teams) != len(self.teams) or set(assigned) != ranks:
+                return False
+            colors = {team.color for team in self.teams if team.color}
+            if colors and colors != {team.color for team in candidate.teams}:
+                return False
+            for place, color in assigned.items():
+                previous_color = self.result_evidence.get(str(place), {}).get("team_color")
+                if (previous_color and previous_color != color
+                        and candidate.result_evidence.get(str(place), {}).get("team_color") != color):
+                    return False
+        return True
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -100,17 +143,24 @@ class RaceRecord:
             "teams": (
                 [t.to_dict() for t in self.teams] if self.teams is not None else None
             ),
+            **({"expected_players": self.expected_players} if self.expected_players else {}),
+            **({"result_evidence": self.result_evidence} if self.result_evidence else {}),
+            **({"disconnect": dataclasses.asdict(self.disconnect)} if self.disconnect else {}),
         }
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> "RaceRecord":
         teams_data = data.get("teams")
+        disconnect = data.get("disconnect")
         return cls(
             race_number=int(data["race_number"]),
             track_name=data.get("track_name"),
             players=list(data.get("players", [])),
             user_rank=data.get("user_rank"),
             mode=data.get("mode"),
+            expected_players=data.get("expected_players"),
+            result_evidence=data.get("result_evidence", {}),
+            disconnect=RaceDisconnect(name=disconnect["name"], color=disconnect["color"]) if disconnect else None,
             placements=[
                 PlayerPlacement.from_dict(p) for p in data.get("placements", [])
             ],
@@ -181,6 +231,7 @@ def race_fields_from_gemini(
         teams.append(TeamGroup(
             name=team.get("name"),
             tag=team.get("tag"),
+            color=team.get("color"),
             points=team.get("race_points"),
             winner=team.get("race_winner"),
             players=tg_players,
@@ -296,19 +347,19 @@ class MatchRecord:
 
     def save(self, match_dir: Path) -> Path:
         """Atomically write this record to ``<match_dir>/match.json``."""
-        match_dir.mkdir(parents=True, exist_ok=True)
         path = match_dir / MATCH_FILE
-        tmp = path.with_suffix(".json.tmp")
-        with tmp.open("w", encoding="utf-8") as f:
-            json.dump(self.to_dict(), f, indent=2, ensure_ascii=False)
-        tmp.replace(path)
+        write_json(path, self.to_dict())
         return path
 
     @classmethod
     def load(cls, match_dir: Path) -> "MatchRecord":
         path = match_dir / MATCH_FILE
         with path.open("r", encoding="utf-8") as f:
-            return cls.from_dict(json.load(f))
+            data = json.load(f)
+        try:
+            return cls.from_dict(data)
+        except (AttributeError, OverflowError, TypeError) as exc:
+            raise ValueError(f"Invalid match record structure in {path}") from exc
 
 
 def list_matches(matches_dir: Path = DEFAULT_MATCHES_DIR) -> list[MatchRecord]:

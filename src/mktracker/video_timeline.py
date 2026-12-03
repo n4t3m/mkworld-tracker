@@ -4,10 +4,15 @@ from __future__ import annotations
 from dataclasses import asdict, dataclass, field
 import hashlib
 import json
-import time
 from pathlib import Path
 
 from mktracker.frame_geometry import FRAME_GEOMETRY_VERSION
+from mktracker.json_storage import write_json
+from mktracker.match_record import FinalStandings
+
+TEAM_SCAN_VERSION = 1
+FINAL_CARD_SCAN_VERSION = 2
+ROSTER_SCORE_SCAN_VERSION = 2
 
 
 def timestamp(seconds: float) -> str:
@@ -26,6 +31,17 @@ class VideoRace:
     placement_evidence: dict[str, dict] = field(default_factory=dict)
     preview_players: list[str] = field(default_factory=list)
     highlighted_rank: int | None = None
+    team_colors: dict[str, str] = field(default_factory=dict)
+    result_format: str | None = None
+    result_retry: str = ""
+
+
+@dataclass
+class VideoFinalCard:
+    standings: FinalStandings
+    seconds: float
+    source: str
+    frames: int
 
 
 @dataclass
@@ -44,6 +60,33 @@ class VideoTimeline:
     item_events: list[dict] = field(default_factory=list)
     item_spin_intervals: list[dict] = field(default_factory=list)
     item_held_intervals: list[dict] = field(default_factory=list)
+    team_scan_version: int = 0
+    rules_race_count: int | None = None
+    rules_teams: str | None = None
+    final_team_totals: dict[str, int] = field(default_factory=dict)
+    final_result_at: float | None = None
+    final_result_source: str = ""
+    results_check_key: str = ""
+    missing_board_scan_key: str = ""
+    final_card: VideoFinalCard | None = None
+    final_card_scan_version: int = 0
+    final_card_status: str = ""
+    roster_score_scan_key: str = ""
+    roster_scores: dict[str, dict[str, dict]] = field(default_factory=dict)
+
+    @property
+    def needs_final_card_scan(self) -> bool:
+        # Version 2 adds recovery from closing score panels. Already verified
+        # cards remain valid evidence and do not need to be read again.
+        return (self.complete and self.final_card_scan_version < FINAL_CARD_SCAN_VERSION
+                and (self.final_card is None or self.final_card_scan_version == 0)
+                and any(race.results is not None for race in self.races))
+
+    @property
+    def needs_team_scan(self) -> bool:
+        return self.team_scan_version < TEAM_SCAN_VERSION and any(
+            race.results is not None and race.placements for race in self.races
+        )
 
     @classmethod
     def create(cls, source: str, duration: float) -> VideoTimeline:
@@ -57,20 +100,15 @@ class VideoTimeline:
         key = hashlib.sha256(identity.encode()).hexdigest()[:20]
         return Path("video_timelines") / f"{key}.json"
 
+    @property
+    def player_corrections_path(self) -> Path:
+        # User edits belong to the recording, independent of detector versions.
+        identity = f"{self.source}|{self.size}|{self.modified_ns}"
+        key = hashlib.sha256(identity.encode()).hexdigest()[:20]
+        return self.cache_path.parent / f"{key}.players.json"
+
     def save(self) -> None:
-        path = self.cache_path
-        path.parent.mkdir(parents=True, exist_ok=True)
-        temporary = path.with_suffix(".tmp")
-        temporary.write_text(json.dumps(asdict(self), indent=2, ensure_ascii=False), encoding="utf-8")
-        # Sync/indexing software can briefly hold an existing file on Windows.
-        for attempt in range(6):
-            try:
-                temporary.replace(path)
-                break
-            except PermissionError:
-                if attempt == 5:
-                    raise
-                time.sleep(.05 * (attempt + 1))
+        write_json(self.cache_path, asdict(self))
 
     @classmethod
     def load(cls, source: str, duration: float) -> VideoTimeline:
@@ -78,6 +116,10 @@ class VideoTimeline:
         try:
             data = json.loads(fresh.cache_path.read_text(encoding="utf-8"))
             data["races"] = [VideoRace(**race) for race in data["races"]]
+            if card := data.get("final_card"):
+                data["final_card"] = VideoFinalCard(
+                    FinalStandings.from_dict(card["standings"]), card["seconds"], card["source"], card["frames"],
+                )
             return cls(**data)
         except (OSError, ValueError, TypeError, KeyError):
             return fresh

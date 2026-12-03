@@ -7,13 +7,20 @@ logic that the history view already displays.
 
 from __future__ import annotations
 
+from collections import Counter
+from dataclasses import replace
+import unicodedata
+
 from mktracker.match_record import (
-    FinalStandings, MatchSettingsRecord, PlayerPlacement, RaceRecord, TeamGroup,
+    FinalStandings, MatchRecord, MatchSettingsRecord, PlayerPlacement, RaceRecord, TeamGroup,
+    race_fields_from_gemini,
 )
 
 # Mario Kart scoring tables: points awarded for each finishing position
 # in a 12-player race (sum=82) and a 24-player race (sum=144).
 MK_POINTS_12P: tuple[int, ...] = (15, 12, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1)
+# A one-player shortfall changes the game's award for every occupied rank.
+MK_POINTS_11P: tuple[int, ...] = MK_POINTS_12P[1:]
 MK_POINTS_24P: tuple[int, ...] = (
     15, 12, 10, 9, 9,
     8, 8, 7, 7, 6, 6, 6, 5, 5, 5,
@@ -43,13 +50,45 @@ TEAM_COLOR_ORDER: dict[str, tuple[str, ...]] = {
 }
 
 
+def team_format_from_colors(colors: set[str]) -> str | None:
+    """Identify the team rule represented by a complete result board."""
+    return next((rule for rule, order in TEAM_COLOR_ORDER.items() if colors == set(order)), None)
+
+
+def name_without_team_tag(name: str, tag: str | None) -> str:
+    """Remove a team tag from a display name when its prefix has a boundary."""
+    if not tag or name[:len(tag)].casefold() != tag.casefold():
+        return name
+    suffix = name[len(tag):]
+    if suffix.strip() and (suffix[0].isspace() or suffix[0].isupper()
+                           or unicodedata.category(suffix[0]).startswith("S")
+                           or not tag[-1].isalpha()):
+        return suffix.lstrip()
+    return name
+
+
+def infer_team_tag(roster: list[tuple[str, ...]]) -> str | None:
+    """Find a short shared prefix with corroboration from distinct players."""
+    spellings: dict[str, Counter[str]] = {}
+    for variants in roster:
+        prefixes = {parts[0] for name in variants if len(parts := name.split(maxsplit=1)) == 2
+                    and 1 <= len(parts[0]) <= 8}
+        for tag in sorted(prefixes):
+            spellings.setdefault(tag.casefold(), Counter())[tag] += 1
+    candidates = []
+    for variants in spellings.values():
+        tag = variants.most_common(1)[0][0]
+        support = sum(any(name_without_team_tag(name, tag) != name for name in names) for names in roster)
+        if support >= 3 and support * 5 >= len(roster) * 4:
+            candidates.append((len(tag), support, tag))
+    candidates.sort(reverse=True)
+    if not candidates or (len(candidates) > 1 and candidates[0][:2] == candidates[1][:2]):
+        return None
+    return candidates[0][2]
+
+
 def _team_label(names: list[str], color: str) -> tuple[str, str | None]:
-    """Use a shared short clan tag only when most players support it."""
-    candidates = {name.split(" ", 1)[0] for name in names if " " in name}
-    matches = [(sum(name.startswith(tag) for name in names), tag)
-               for tag in candidates if 1 <= len(tag) <= 8]
-    support, tag = max(matches, default=(0, ""))
-    tag = tag if support >= 3 and support / len(names) >= .8 else None
+    tag = infer_team_tag([(name,) for name in names])
     return tag or color.title(), tag
 
 
@@ -64,6 +103,8 @@ def local_final_standings(
     missing players or team totals. Equal scores receive the same competition
     rank, as on the no-team game card.
     """
+    if any(not name.strip() for _, _, name, _ in rows):
+        return None
     if teams_setting == "No Teams" and 1 <= player_count <= 24:
         columns = 1 if player_count <= 12 else 2
         column_sizes = ([player_count] if columns == 1 else
@@ -129,11 +170,12 @@ def local_final_standings(
     for team_index, (cells, color) in enumerate(zip(team_cells, colors)):
         players = [placements[cell] for cell in cells]
         label, tag = labels[team_index]
-        if tag and sum(other_tag == tag for _, other_tag in labels) > 1:
+        if tag and sum(other_tag.casefold() == tag.casefold() for _, other_tag in labels
+                       if other_tag) > 1:
             label, tag = color.title(), None
         groups.append(TeamGroup(
             name=label, tag=tag, points=totals[team_index],
-            winner=totals[team_index] == high, players=players,
+            winner=totals[team_index] == high, players=players, color=color,
         ))
     return FinalStandings(
         mode=teams_setting.lower().replace(" ", "_"),
@@ -155,6 +197,8 @@ def local_race_teams(
     colors = TEAM_COLOR_ORDER.get(teams_setting)
     if colors is None or len(placements) not in DERIVED_PLAYER_COUNTS:
         return None
+    if sorted(rank for rank, _ in placements) != list(range(1, len(placements) + 1)):
+        return None
     if any(colors_by_place.get(place) not in colors for place, _ in placements):
         return None
     groups = {color: [] for color in colors}
@@ -174,10 +218,11 @@ def local_race_teams(
     for color in colors:
         group = groups[color]
         label, tag = labels[color]
-        if tag and sum(other_tag == tag for _, other_tag in labels.values()) > 1:
+        if tag and sum(other_tag.casefold() == tag.casefold() for _, other_tag in labels.values()
+                       if other_tag) > 1:
             label, tag = color.title(), None
         structured.append({
-            "name": label, "tag": tag,
+            "name": label, "tag": tag, "color": color,
             "race_points": points[color], "race_winner": points[color] == highest,
             "players": [{"place": place, "name": name} for place, name in group],
         })
@@ -215,10 +260,12 @@ def assign_tag(name: str, known_tags: set[str]) -> str | None:
     Prefers an exact space-delimited match, then the longest prefix match
     (handles cases like ``EMA☆Flav`` — no space but still tagged ``EMA``).
     """
-    space = name.find(" ")
-    if space > 0 and name[:space] in known_tags:
-        return name[:space]
-    matches = [t for t in known_tags if name.startswith(t)]
+    folded = name.casefold()
+    prefix = folded.partition(" ")[0]
+    exact = [tag for tag in known_tags if tag.casefold() == prefix]
+    if len(exact) == 1:
+        return exact[0]
+    matches = [tag for tag in known_tags if folded.startswith(tag.casefold())]
     if matches:
         return max(matches, key=len)
     return None
@@ -246,6 +293,11 @@ def race_team_scores(
     team_count = TEAM_COUNTS.get(settings.teams)
     if team_count is None:
         return None
+    race = race_for_scoring(race, settings)
+    if race.expected_players and sorted(row.place for row in race.placements) != list(
+        range(1, race.expected_players + 1)
+    ):
+        return None
 
     player_count = race_player_count(race)
     derive_locally = player_count in DERIVED_PLAYER_COUNTS
@@ -269,11 +321,13 @@ def race_team_scores(
     if not race.placements:
         return None
 
-    spaced_tags: set[str] = set()
+    tag_counts: dict[str, Counter] = {}
     for p in race.placements:
         space = p.name.find(" ")
         if space > 0:
-            spaced_tags.add(p.name[:space])
+            tag = p.name[:space]
+            tag_counts.setdefault(tag.casefold(), Counter())[tag] += 1
+    spaced_tags = {spellings.most_common(1)[0][0] for spellings in tag_counts.values()}
     if len(spaced_tags) < team_count:
         return None
 
@@ -288,7 +342,149 @@ def race_team_scores(
         buckets[tag] += points
 
     nonzero = {t: pts for t, pts in buckets.items() if pts > 0}
-    if len(nonzero) < 2:
+    if len(nonzero) != team_count:
         return None
-    top = sorted(buckets.items(), key=lambda kv: kv[1], reverse=True)
-    return top[:team_count]
+    return sorted(nonzero.items(), key=lambda kv: kv[1], reverse=True)
+
+
+def race_for_scoring(race: RaceRecord, settings: MatchSettingsRecord) -> RaceRecord:
+    """Project a verified 11-player board onto the 12-player points scale."""
+    dc = race.disconnect
+    if not dc or race.expected_players != 12 or settings.teams != "Two Teams":
+        return race
+    if sorted(row.place for row in race.placements) != list(range(1, 12)):
+        return race
+    colors = {row.place: race.result_evidence.get(str(row.place), {}).get("team_color")
+              for row in race.placements}
+    counts = Counter(colors.values())
+    if (set(counts) != {"red", "blue"} or counts.get(dc.color) != 5
+            or not dc.name.strip() or any(_team_key(row.name) == _team_key(dc.name) for row in race.placements)):
+        return race
+    colors[12] = dc.color
+    rows = [(row.place, row.name) for row in race.placements] + [(12, dc.name)]
+    structured = local_race_teams(rows, colors, settings.teams)
+    if structured is None:
+        return race
+    mode, teams, placements = race_fields_from_gemini(structured)
+    evidence = {**race.result_evidence, "12": {"team_color": dc.color, "status": "disconnect"}}
+    return replace(race, mode=mode, teams=teams, placements=placements, result_evidence=evidence)
+
+
+def recorded_team_totals(record: MatchRecord) -> tuple[dict[str, int], int]:
+    """Add earned points once per confirmed race using stable game colors."""
+    colors = TEAM_COLOR_ORDER.get(record.settings.teams, ())
+    totals = dict.fromkeys(colors, 0)
+    counted = set()
+    for race in record.races:
+        race = race_for_scoring(race, record.settings)
+        groups = {team.color: team for team in race.teams or []}
+        if not colors or set(groups) != set(colors) or race.race_number in counted:
+            continue
+        players = [player for team in groups.values() for player in team.players]
+        size = race.expected_players or len(players)
+        if size not in DERIVED_PLAYER_COUNTS or sorted(p.place for p in players) != list(range(1, size + 1)):
+            continue
+        if any(race.result_evidence.get(str(player.place), {}).get("team_color") != color
+               for color, team in groups.items() for player in team.players):
+            continue
+        for color, team in groups.items():
+            totals[color] += sum(points_for_place(player.place, size) for player in team.players)
+        counted.add(race.race_number)
+    return totals, len(counted)
+
+
+def _team_key(label: str) -> str:
+    return unicodedata.normalize("NFKC", label).strip().casefold()
+
+
+def match_team_scores(
+    record: MatchRecord, team_tags: dict[str, str] | None = None,
+) -> tuple[list[tuple[str, int]], set[int]]:
+    """Sum complete, comparable race boards using team colors or stable tags."""
+    colors = TEAM_COLOR_ORDER.get(record.settings.teams)
+    if not colors:
+        return [], set()
+    team_tags = team_tags or {}
+
+    color_keys = set(colors)
+    unnamed_teams = {"", *(f"team {i + 1}" for i in range(len(colors)))}
+    aliases = {color: {color} for color in colors}
+    tags = {color: Counter[str]() for color in colors}
+    boards = {}
+    for race in record.races:
+        race = race_for_scoring(race, record.settings)
+        if race.race_number in boards or not 1 <= race.race_number <= record.settings.race_count:
+            continue
+        ranks = sorted(player.place for player in race.placements)
+        size = race.expected_players or len(ranks)
+        if (not race.expected_players and size not in DERIVED_PLAYER_COUNTS
+                or not ranks or ranks != list(range(1, size + 1))):
+            continue
+        teams = race.teams or []
+        if teams and (len(teams) != len(colors) or any(not team.players for team in teams)
+                      or sorted(player.place for team in teams for player in team.players) != ranks):
+            continue
+        points = race_team_scores(race, record.settings)
+        if not points or len(points) != len(colors):
+            continue
+
+        team_colors = {team.color for team in teams if team.color}
+        if team_colors:
+            if team_colors != color_keys or any(
+                evidence.get("team_color") not in (None, team.color)
+                for team in teams for player in team.players
+                if (evidence := race.result_evidence.get(str(player.place)))
+            ):
+                continue
+            boards[race.race_number] = (
+                True, {team.color: (team.color.title(), score) for team, (_, score) in zip(teams, points)}
+            )
+            for team in teams:
+                if team.tag and _team_key(team.tag) != team.color:
+                    tags[team.color][team.tag] += 1
+                elif team.name and _team_key(team.name) != team.color:
+                    tags[team.color][team.name] += 1
+                for label in (team.tag, team.name):
+                    if label:
+                        aliases.setdefault(_team_key(label), set()).add(team.color)
+            continue
+
+        labels = [team.tag or team.name for team in teams] if teams else [name for name, _ in points]
+        if any(not label or _team_key(label) in unnamed_teams for label in labels):
+            continue
+        entries = {_team_key(label): (label, score) for label, (_, score) in zip(labels, points)}
+        if len(entries) == len(colors):
+            boards[race.race_number] = (False, entries)
+
+    if not boards:
+        return [], set()
+    use_colors = any(colored for colored, _ in boards.values())
+    if use_colors:
+        labels_by_key = {}
+        for color, votes in tags.items():
+            tag = next((label for label, _ in votes.most_common()
+                        if aliases[_team_key(label)] == {color}), None)
+            labels_by_key[color] = team_tags.get(color) or tag or color.title()
+    else:
+        key_sets = Counter(frozenset(entries) for _, entries in boards.values())
+        keys, _ = key_sets.most_common(1)[0]
+        labels_by_key = {
+            key: team_tags.get(key, label) for _, entries in boards.values() if entries.keys() == keys
+            for key, (label, _) in entries.items()
+        }
+
+    totals = dict.fromkeys(labels_by_key, 0)
+    counted = set()
+    for number, (colored, entries) in boards.items():
+        if use_colors and not colored:
+            matched = [aliases.get(key, ()) for key in entries]
+            if any(len(options) != 1 for options in matched):
+                continue
+            entries = {next(iter(options)): entry for options, entry in zip(matched, entries.values())}
+        if entries.keys() != totals.keys():
+            continue
+        for key, (_, score) in entries.items():
+            totals[key] += score
+        counted.add(number)
+    return sorted(((labels_by_key[key], points) for key, points in totals.items()),
+                  key=lambda row: -row[1]), counted
