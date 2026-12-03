@@ -11,7 +11,9 @@ from __future__ import annotations
 
 import dataclasses
 import logging
-from datetime import datetime
+import re
+from datetime import date, datetime
+from html import escape
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -33,6 +35,8 @@ from PySide6.QtWidgets import (
     QScrollArea,
     QSizePolicy,
     QStackedWidget,
+    QTreeWidget,
+    QTreeWidgetItem,
     QVBoxLayout,
     QWidget,
 )
@@ -59,7 +63,14 @@ from mktracker.match_record import (
     list_matches,
     race_fields_from_gemini,
 )
-from mktracker.table_generator import generate_table
+from mktracker.player_placements import PlacementRace, PlayerCorrection
+from mktracker.recording_score import RecordingScore, score_total
+from mktracker.results_table import (
+    corrected_video_final, final_score_differences, match_table_record, recording_standings,
+)
+from mktracker.recording_quality import RecordingQuality
+from mktracker.table_generator import format_table_date, generate_table, render_standings_table
+from mktracker.video_timeline import VideoFinalCard
 
 if TYPE_CHECKING:
     from mktracker.state_machine import GameStateMachine
@@ -125,7 +136,37 @@ def _load_track_icon(track_name: str | None) -> QPixmap | None:
     return pixmap
 
 
-from mktracker.team_scoring import race_team_scores as _race_team_scores
+from mktracker.team_scoring import (
+    race_team_scores as _race_team_scores, recorded_team_totals,
+)
+
+
+def _race_result_note(race: RaceRecord, settings: MatchSettingsRecord) -> QLabel | None:
+    if race.expected_players and len(race.placements) < race.expected_players:
+        message = f"Score review needed · {len(race.placements)}/{race.expected_players} placements read"
+    elif any(row.get("status") != "confirmed" for row in race.result_evidence.values()):
+        message = "Score review needed · check uncertain roster readings"
+    elif race.result_evidence and settings.teams != "No Teams" and not race.teams:
+        message = "Score review needed · team membership could not be confirmed"
+    else:
+        return None
+    label = QLabel(message)
+    label.setWordWrap(True)
+    label.setStyleSheet("QLabel { color: #f0c674; }")
+    return label
+
+
+def _show_result_evidence(label: QLabel, race: RaceRecord, place: int) -> None:
+    evidence = race.result_evidence.get(str(place), {})
+    if not evidence:
+        return
+    names = dict.fromkeys([evidence.get("ocr_name"), *evidence.get("spellings", []),
+                           *evidence.get("alternatives", [])])
+    lines = [f"Readings supported by {evidence.get('frames', 0)} frames"]
+    lines.extend(f"OCR read {name}" for name in names if name)
+    label.setToolTip("<qt>" + "<br>".join(escape(line) for line in lines) + "</qt>")
+    if evidence.get("status") != "confirmed":
+        label.setText(label.text() + " [review]")
 
 
 def _format_timestamp(iso: str | None) -> str:
@@ -242,6 +283,10 @@ class _RaceCard(QFrame):
             title_row.addWidget(badge)
 
         mid.addLayout(title_row)
+
+        review_note = _race_result_note(race, self._settings)
+        if review_note is not None:
+            mid.addWidget(review_note)
 
         team_score_widget = self._build_team_score(race)
         if team_score_widget is not None:
@@ -944,7 +989,7 @@ class _TableEditDialog(QDialog):
 
         self._record.final_standings = standings
         try:
-            png = generate_table(self._record)
+            png = generate_table(match_table_record(self._record, self._match_dir))
             (self._match_dir / "table.png").write_bytes(png)
             self._record.save(self._match_dir)
         except Exception as exc:
@@ -1437,8 +1482,9 @@ class _TableImageCard(QFrame):
 
     def __init__(
         self,
-        path: Path,
+        path: Path | None,
         *,
+        image_data: bytes | None = None,
         show_edit_button: bool = True,
         show_refetch_button: bool = False,
     ) -> None:
@@ -1463,7 +1509,11 @@ class _TableImageCard(QFrame):
         header_row.addStretch()
 
         self._full_pixmap: QPixmap | None = None
-        pm = QPixmap(str(path))
+        pm = QPixmap()
+        if image_data is not None:
+            pm.loadFromData(image_data, "PNG")
+        elif path is not None:
+            pm.load(str(path))
         if not pm.isNull():
             self._full_pixmap = pm
 
@@ -1500,7 +1550,7 @@ class _TableImageCard(QFrame):
         image_label = QLabel()
         image_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
         if self._full_pixmap is None:
-            image_label.setText(f"{path.name} could not be loaded")
+            image_label.setText(f"{path.name if path else 'Table image'} could not be loaded")
             image_label.setStyleSheet(
                 "QLabel { color: #666; font-style: italic; padding: 20px; }"
             )
@@ -1547,10 +1597,161 @@ class _TableImageCard(QFrame):
         self._copy_btn.setText("Copied!")
         self._copy_btn.setEnabled(False)
         from PySide6.QtCore import QTimer
-        QTimer.singleShot(1200, lambda: (
+        QTimer.singleShot(1200, self._copy_btn, lambda: (
             self._copy_btn.setText(original),
             self._copy_btn.setEnabled(True),
         ))
+
+
+def _recording_image_header(source: str, detected: int, expected: int | None) -> str:
+    races = expected if expected is not None else detected
+    label = f"{races} {'race' if races == 1 else 'races'}"
+    if expected is None:
+        label += " detected"
+    if match := re.search(r"(?<!\d)\d{4}-\d{2}-\d{2}(?!\d)", Path(source).stem):
+        try:
+            return f"{format_table_date(date.fromisoformat(match[0]))}  •  {label}"
+        except ValueError:
+            pass
+    return label
+
+
+class RecordingTableDialog(QDialog):
+    """Shows the copyable results table for the current Video Review source."""
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.setWindowTitle("Video Review · Results Table")
+        self.resize(790, 690)
+        self._session = None
+        layout = QVBoxLayout(self)
+        self._caption = QLabel()
+        self._caption.setTextFormat(Qt.TextFormat.PlainText)
+        self._caption.setWordWrap(True)
+        layout.addWidget(self._caption)
+        self._differences = QTreeWidget()
+        self._differences.setHeaderLabels(["Player", "Team", "Race-board points", "Final points"])
+        self._differences.setRootIsDecorated(False)
+        self._differences.hide()
+        layout.addWidget(self._differences)
+        self._scroll = QScrollArea()
+        self._scroll.setWidgetResizable(True)
+        layout.addWidget(self._scroll, 1)
+        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Close)
+        buttons.rejected.connect(self.close)
+        self._difference_button = buttons.addButton("Show score differences", QDialogButtonBox.ButtonRole.ActionRole)
+        self._difference_button.clicked.connect(self._toggle_differences)
+        self._difference_button.hide()
+        layout.addWidget(buttons)
+
+    def _toggle_differences(self) -> None:
+        reveal = self._differences.isHidden()
+        self._differences.setVisible(reveal)
+        self._difference_button.setText("Hide score differences" if reveal else "Show score differences")
+
+    def set_session(
+        self, source: str, races: list[PlacementRace], corrections: dict[str, PlayerCorrection],
+        *, checking_teams: bool = False, audit: RecordingQuality | None = None,
+        final: VideoFinalCard | None = None, final_status: str = "",
+        score: RecordingScore | None = None, expected_races: int | None = None,
+    ) -> None:
+        session = (source, races, corrections, checking_teams, audit, final, final_status, score, expected_races)
+        if session == self._session:
+            return
+        self._session = session
+        old_widget = self._scroll.takeWidget()
+        if old_widget is not None:
+            old_widget.deleteLater()
+        race_table, count = recording_standings(races, corrections)
+        game_standings = corrected_video_final(final.standings, races, corrections) if final else None
+        standings = game_standings or race_table
+        coverage = f"Points from {count} of {len(races)} races"
+        title = standings.mode.replace("_", " ").title() if standings.teams else "Individual standings"
+        comparison = f"Compared with {count} of {len(races)} race boards"
+        caption = (f"{Path(source).name} · Verified {final.source}\n{title} · {comparison}" if final else
+                   f"{Path(source).name} · {title} · {coverage}")
+        if checking_teams:
+            caption += " · Checking team format…"
+        title_in_image = title
+        if audit and (audit.count_note or audit.score_note):
+            caption += "\n" + " ".join(filter(None, (audit.count_note, audit.score_note)))
+            title_in_image = f"Provisional · {audit.status}"
+        if final:
+            title_in_image = "Game final standings" if final.source == "final card" else "Closing standings"
+        elif final_status in ("conflicting", "incomplete"):
+            reason = "Final card readings conflict" if final_status == "conflicting" else "Final card incomplete"
+            caption += f"\n{reason}. Showing recorded race-board points."
+            title_in_image = f"Provisional · {reason}"
+        if score is not None:
+            standings = score.standings
+            race_table = score.recorded
+            coverage = f"{score.points}/{score.expected_points} points"
+            title = standings.mode.replace("_", " ").title() if standings.teams else "Individual standings"
+            missing = score.expected_points - score.points
+            unresolved = bool(audit and (audit.format_conflict or
+                                         (not score.recovered_points and any(not race.ready for race in audit.races))))
+            provisional = bool(missing or unresolved)
+            title_in_image = f"{'Provisional · ' if provisional else ''}{score.points}/{score.expected_points} race points"
+            caption = (f"{Path(source).name} · {title}\n{coverage} · "
+                       f"{score.complete_boards}/{score.expected_races} complete race boards")
+            if score.normalized_short_board:
+                caption += "\n11-player race normalized to 12-player awards"
+            elif score.recovered_points:
+                caption += (f"\n{score.recorded_points} from race boards · "
+                            f"{score.recovered_points} from verified scoreboard totals")
+            if missing:
+                caption += f"\nProvisional · {missing} points still unaccounted for"
+            elif unresolved:
+                caption += "\nProvisional · Some player identities or team assignments still need evidence"
+            if game_standings:
+                if game_standings.teams:
+                    totals = ", ".join(f"{team.color.title()} {team.points}" for team in game_standings.teams)
+                    caption += f"\nGame final: {totals} · {score_total(game_standings)} points"
+                else:
+                    caption += f"\nGame final: {score_total(game_standings)} points"
+            if checking_teams:
+                caption += "\nChecking team assignments…"
+        self._differences.clear()
+        differences = final_score_differences(race_table, game_standings) if game_standings else []
+        for entry in differences:
+            self._differences.addTopLevelItem(QTreeWidgetItem([
+                entry.player,
+                entry.color.title() if entry.color else "—",
+                str(entry.race_points) if entry.race_points is not None else "Absent",
+                str(entry.final_points) if entry.final_points is not None else "Absent",
+            ]))
+        for column in range(4):
+            self._differences.resizeColumnToContents(column)
+        if differences:
+            row_height = self._differences.sizeHintForRow(0)
+            header_height = self._differences.header().sizeHint().height()
+            self._differences.setMaximumHeight(min(140, header_height + len(differences) * row_height + 8))
+        self._difference_button.setVisible(bool(differences))
+        if not differences:
+            self._differences.hide()
+            self._difference_button.setText("Show score differences")
+        self._caption.setText(caption if source else "")
+        if standings.players:
+            try:
+                png = render_standings_table(
+                    standings, _recording_image_header(source, len(races), score.expected_races if score else expected_races),
+                    source, local_fonts_only=True, credit="MKWorld Tracker",
+                    header_detail=title_in_image if score else f"{title_in_image} · {title if final else coverage}",
+                    points_heading="Total Points",
+                )
+                self._scroll.setWidget(_TableImageCard(None, image_data=png, show_edit_button=False))
+                return
+            except (OSError, ValueError):
+                logger.exception("Failed to render recording standings")
+                message = "Could not render the results table."
+        elif source:
+            message = "Waiting for a complete race results board."
+        else:
+            message = "Open a Custom Room recording to view its results table."
+        label = QLabel(message)
+        label.setWordWrap(True)
+        label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self._scroll.setWidget(label)
 
 
 class _MatchTimelinePane(QScrollArea):
@@ -1680,9 +1881,20 @@ class _MatchTimelinePane(QScrollArea):
 
         header = self._build_header(record, live=live)
         self._layout.addWidget(header)
+        totals, count = recorded_team_totals(record)
+        if count:
+            summary = "  ·  ".join(f"{color.title()} {points}" for color, points in totals.items())
+            self._layout.addWidget(QLabel(f"Recorded team points ({count}/{len(record.races)} races) · {summary}"))
 
         table_path = self._matches_dir / record.match_id / "table.png"
         results_path = self._matches_dir / record.match_id / "match_results.png"
+        table_record = match_table_record(record, match_dir)
+        corrected_image = None
+        if table_record is not record:
+            try:
+                corrected_image = generate_table(table_record)
+            except Exception:
+                logger.exception("Failed to render corrected table for %s", record.match_id)
 
         # Self-heal: if the record has final_standings but table.png is
         # missing on disk (e.g. _save_match_table hit a transient I/O blip
@@ -1695,7 +1907,7 @@ class _MatchTimelinePane(QScrollArea):
             and not table_path.exists()
         ):
             try:
-                png = generate_table(record)
+                png = corrected_image or generate_table(table_record)
                 table_path.write_bytes(png)
             except Exception:
                 logger.exception(
@@ -1703,9 +1915,10 @@ class _MatchTimelinePane(QScrollArea):
                     record.match_id,
                 )
 
-        if record.final_standings is not None and table_path.exists():
+        if record.final_standings is not None and (table_path.exists() or corrected_image is not None):
             card = _TableImageCard(
                 table_path,
+                image_data=corrected_image,
                 show_edit_button=not live,
                 show_refetch_button=not live and results_path.exists(),
             )
@@ -1777,7 +1990,7 @@ class _MatchTimelinePane(QScrollArea):
                 self._layout.addWidget(_PendingRaceCard(n))
 
         if record.final_standings is not None:
-            self._layout.addWidget(_FinalStandingsCard(record.final_standings))
+            self._layout.addWidget(_FinalStandingsCard(table_record.final_standings))
         elif live:
             self._layout.addWidget(_PendingFinalStandingsCard())
 
@@ -2248,6 +2461,9 @@ class _RaceDetailView(QWidget):
         meta = QLabel("  ·  ".join(meta_parts))
         meta.setStyleSheet("QLabel { color: #9ab; font-size: 12px; }")
         layout.addWidget(meta)
+        review_note = _race_result_note(race, settings)
+        if review_note is not None:
+            layout.addWidget(review_note)
 
         # Team score summary if applicable
         scores = _race_team_scores(race, settings)
@@ -2293,6 +2509,8 @@ class _RaceDetailView(QWidget):
                 layout.addWidget(th)
                 for p in sorted(team.players, key=lambda x: x.place):
                     row = QLabel(f"    {p.place:>2}.  {p.name}")
+                    row.setTextFormat(Qt.TextFormat.PlainText)
+                    _show_result_evidence(row, race, p.place)
                     row.setStyleSheet(
                         "QLabel { color: #ccc; font-family: Consolas, monospace; }"
                     )
@@ -2300,6 +2518,8 @@ class _RaceDetailView(QWidget):
         elif race.placements:
             for p in sorted(race.placements, key=lambda x: x.place):
                 row = QLabel(f"{p.place:>2}.  {p.name}")
+                row.setTextFormat(Qt.TextFormat.PlainText)
+                _show_result_evidence(row, race, p.place)
                 row.setStyleSheet(
                     "QLabel { color: #ccc; font-family: Consolas, monospace; }"
                 )
@@ -2585,7 +2805,7 @@ class MatchDetailView(QWidget):
         if record.completed_at is None:
             record.completed_at = datetime.now().isoformat()
         try:
-            png = generate_table(record)
+            png = generate_table(match_table_record(record, match_dir))
             (match_dir / "table.png").write_bytes(png)
         except Exception:
             logger.exception("Failed to regenerate table after refetch")
@@ -2723,12 +2943,19 @@ class MatchDetailView(QWidget):
             )
             return
         existing = record.races[idx]
-        record.races[idx] = dataclasses.replace(
+        candidate = dataclasses.replace(
             existing,
             mode=mode or existing.mode,
             placements=placements,
             teams=teams if teams else None,
         )
+        if not existing.accepts_result(candidate):
+            QMessageBox.warning(
+                self, "Incomplete results",
+                "The new reading did not confirm all saved placements and teams. The saved result was kept.",
+            )
+            return
+        record.races[idx] = candidate
         try:
             record.save(match_dir)
         except Exception as exc:

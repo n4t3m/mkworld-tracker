@@ -23,8 +23,12 @@ from mktracker.detection.name_consensus import PlacementConsensus
 from mktracker.detection.session_names import reconcile_names
 from mktracker.detection.preview_roster import PreviewRoster
 from mktracker.detection.track_select import TrackSelectDetector
+from mktracker.detection.team_results import read_team_grid_for_model
 from mktracker.detection.tracks import course_text_candidates, match_track_name
-from mktracker.video_timeline import VideoRace, VideoTimeline
+from mktracker.player_placements import video_placement_races
+from mktracker.team_scoring import team_format_from_colors
+from mktracker.hit_scan import HIT_SCAN_VERSION, scan_hit_events
+from mktracker.video_timeline import TEAM_SCAN_VERSION, VideoRace, VideoTimeline
 
 
 def _at_analysis_size(frame: np.ndarray) -> np.ndarray:
@@ -233,6 +237,18 @@ def _colored_room_size(result: dict) -> int:
     return 12
 
 
+def _read_result_frame(frame, detector, name_model, color_model) -> dict | None:
+    dark = name_model if name_model is not None and not name_model.disabled else None
+    color = color_model if color_model is not None and not color_model.disabled else None
+    if dark is None and color is None:
+        return detector.detect(frame, teams=True) if has_result_table(frame) else None
+    grid = detector.detect(frame, teams=True, model_only=True, dark_model=dark, color_model=color)
+    if not grid or grid.get("type") != "race":
+        return grid
+    reader = color if grid.get("name_crop_x") is not None else dark
+    return reader.read(frame, grid) if reader is not None else detector.detect(frame, teams=True)
+
+
 def analyze_video(
     source: str,
     *,
@@ -357,29 +373,9 @@ def analyze_video(
                             and (current is None or current.results is None)
                             and not has_race_point_differentials(frame)):
                         continue
-                    model_ready = ((name_model is not None and not name_model.disabled)
-                                   or (color_model is not None and not color_model.disabled))
-                    colored_result = False
-                    if model_ready:
-                        result = result_detector.detect(frame, teams=True, model_only=True,
-                                                        dark_model=name_model, color_model=color_model)
-                        if result and result.get("type") == "race":
-                            colored_result = result.get("name_crop_x") is not None
-                            if colored_result:
-                                if color_model is not None and not color_model.disabled:
-                                    result = color_model.read(frame, result)
-                                else:
-                                    result = result_detector.detect(frame, teams=True)
-                            else:
-                                if name_model is not None and not name_model.disabled:
-                                    result = name_model.read(frame, result)
-                                else:
-                                    result = result_detector.detect(frame, teams=True)
-                    else:
-                        if not has_result_table(frame):
-                            continue
-                        result = result_detector.detect(frame, teams=True)
+                    result = _read_result_frame(frame, result_detector, name_model, color_model)
                     if result and result.get("type") == "race" and result.get("results"):
+                        colored_result = result.get("name_crop_x") is not None
                         if current is None:
                             current = VideoRace(
                                 start=0, track="Result clip", results=t,
@@ -392,6 +388,8 @@ def analyze_video(
                             current.review_note += " Result table found; finish banner is outside this clip."
                         if current.results is None:
                             current.results = t
+                        if result.get("result_format") == "team" or current.result_format is None:
+                            current.result_format = result.get("result_format")
                         overall_streak = 0
                         previous_placements = len(current.placements)
                         name_votes.add(result, frame_id=hash(frame.tobytes()))
@@ -491,6 +489,70 @@ def _sample_window(cap, start: float, end: float, *, cancelled=lambda: False,
         yield float(t), frame
 
 
+def scan_team_layout(timeline: VideoTimeline, *, cancelled=lambda: False) -> bool:
+    """Read team colours from saved result windows without rereading names."""
+    if not timeline.needs_team_scan or cancelled():
+        return False
+    cap = cv2.VideoCapture(timeline.source)
+    if not cap.isOpened():
+        raise ValueError(f"Cannot open video: {timeline.source}")
+    try:
+        for race, board in zip(timeline.races, video_placement_races(timeline)):
+            if cancelled():
+                return False
+            if race.results is None or not board.complete:
+                continue
+            if race.result_format == "individual" or (len(race.team_colors) == len(board.placements)
+                                                       and team_format_from_colors(set(race.team_colors.values()))):
+                continue
+            expected = set(range(1, board.expected + 1))
+            votes = {rank: Counter() for rank in expected}
+            seen_frames = set()
+            start = max(0, race.results - .5)
+            end = min(race.results + 6, timeline.duration)
+            for _, frame in _sample_window(cap, start, end, interval=.5, cancelled=cancelled):
+                frame = _at_analysis_size(frame)
+                key = hash(frame.tobytes())
+                if key in seen_frames:
+                    continue
+                seen_frames.add(key)
+                grid = read_team_grid_for_model(frame, rank_only=True)
+                for rank, color in (grid or {}).get("team_colors", {}).items():
+                    if rank in votes:
+                        votes[rank][color] += 1
+                colors = {}
+                for rank, readings in votes.items():
+                    if readings:
+                        color, count = readings.most_common(1)[0]
+                        if count >= 2 and count * 4 >= readings.total() * 3:
+                            colors[str(rank)] = color
+                colors.update(race.team_colors)
+                if len(colors) == len(expected) and team_format_from_colors(set(colors.values())):
+                    race.team_colors = colors
+                    race.result_format = "team"
+                    break
+        if cancelled():
+            return False
+        timeline.team_scan_version = TEAM_SCAN_VERSION
+        timeline.save()
+        return True
+    except pytesseract.TesseractNotFoundError:
+        return False
+    finally:
+        cap.release()
+
+
+def finish_video_analysis(timeline: VideoTimeline, *, progress=lambda timeline: None,
+                          cancelled=lambda: False) -> None:
+    """Fill missing team and HUD data on an analyzed recording."""
+    if not timeline.complete or cancelled():
+        return
+    if scan_team_layout(timeline, cancelled=cancelled):
+        progress(timeline)
+    if timeline.hit_scan_version < HIT_SCAN_VERSION and not cancelled():
+        scan_hit_events(timeline, cancelled=cancelled, progress=progress)
+
+
 def refresh_names(timeline: VideoTimeline, *, progress=lambda timeline: None, cancelled=lambda: False) -> None:
     """Re-read saved race results without decoding an entire recording again."""
     cap = cv2.VideoCapture(timeline.source)
@@ -531,6 +593,10 @@ def refresh_names(timeline: VideoTimeline, *, progress=lambda timeline: None, ca
             overall_streak = 0
             race.results = None
             race.highlighted_rank = None
+            race.team_colors = {}
+            race.result_format = None
+            race.result_retry = ""
+            timeline.team_scan_version = 0
             samples = (_sample_window(cap, window_start, window_end,
                                       cancelled=cancelled, interval=.5)
                        if name_model is not None or color_model is not None else
@@ -539,36 +605,17 @@ def refresh_names(timeline: VideoTimeline, *, progress=lambda timeline: None, ca
                 if cancelled():
                     break
                 frame = _at_analysis_size(frame)
-                model_ready = ((name_model is not None and not name_model.disabled)
-                               or (color_model is not None and not color_model.disabled))
-                colored_result = False
-                if model_ready:
-                    result = detector.detect(frame, teams=True, model_only=True,
-                                             dark_model=name_model, color_model=color_model)
-                    if result and result.get("type") == "race":
-                        colored_result = result.get("name_crop_x") is not None
-                        if colored_result:
-                            if color_model is not None and not color_model.disabled:
-                                result = color_model.read(frame, result)
-                            else:
-                                result = detector.detect(frame, teams=True)
-                        else:
-                            if name_model is not None and not name_model.disabled:
-                                result = name_model.read(frame, result)
-                            else:
-                                result = detector.detect(frame, teams=True)
-                else:
-                    if not has_result_table(frame):
-                        continue
-                    result = detector.detect(frame, teams=True)
+                result = _read_result_frame(frame, detector, name_model, color_model)
                 if not result:
                     continue
                 if result["type"] == "race" and result.get("results"):
                     if race.results is None:
                         race.results = t
+                    if result.get("result_format") == "team" or race.result_format is None:
+                        race.result_format = result.get("result_format")
                     seen_race = True
                     overall_streak = 0
-                    if colored_result:
+                    if result.get("name_crop_x") is not None:
                         colored_room_size = _colored_room_size(result)
                     votes.add(result, frame_id=hash(frame.tobytes()))
                     if result.get("highlighted_rank_source") in ("grid", "ocr_confident"):

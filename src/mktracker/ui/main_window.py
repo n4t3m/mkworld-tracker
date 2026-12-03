@@ -31,6 +31,7 @@ from PySide6.QtWidgets import (
     QSlider,
     QStatusBar,
     QTabWidget,
+    QTextBrowser,
     QVBoxLayout,
     QWidget,
 )
@@ -46,7 +47,6 @@ from mktracker.detection.hud_coins import HudCoinReader
 from mktracker.detection.hud_laps import HudLapReader
 from mktracker.detection.hud_items import HudItemReader, ITEM_NAMES
 from mktracker.detection.hit_events import HIT_SCAN_VERSION
-from mktracker.hit_scan import scan_hit_events
 from mktracker.discord_webhook import (
     EVENT_MATCH_END,
     EVENT_MATCH_START,
@@ -66,18 +66,35 @@ from mktracker.gemini_client import (
     verify_api_key,
 )
 from mktracker.state_machine import GameState, GameStateMachine
-from mktracker.ui.match_history import MatchHistoryView
-from mktracker.video_analysis import analyze_video, refresh_names
+from mktracker.ui.match_history import MatchHistoryView, RecordingTableDialog
+from mktracker.ui.player_placements import PlayerPlacementsDialog
+from mktracker.ui.recording_library import RecordingLibraryDialog
+from mktracker.recording_library import VIDEO_FILTER
+from mktracker.recording_quality import recording_quality
+from mktracker.recording_score import score_recording
+from mktracker.match_record import MATCH_FILE, MatchRecord
+from mktracker.player_placements import (
+    PLAYER_CORRECTIONS_FILE, live_placement_races, load_player_corrections, video_placement_races,
+)
+from mktracker.video_analysis import analyze_video, finish_video_analysis, refresh_names, scan_team_layout
+from mktracker.video_final_standings import scan_final_standings
+from mktracker.video_result_checks import scan_results_checks
+from mktracker.video_roster import roster_events
+from mktracker.video_result_recovery import (
+    needs_missing_board_scan, needs_result_gap_retry, recover_missing_boards, retry_result_gaps,
+)
+from mktracker.video_roster_scores import needs_roster_score_scan, scan_roster_scores
 from mktracker.video_timeline import VideoTimeline, timestamp
 from mktracker.detection.font_symbols import configured_font_path, save_font_path
 
 _CAPTURE_DIR = "captured_frames"
 
 
-def _review_timeline_entries(timeline: VideoTimeline) -> tuple:
+def _review_timeline_entries(timeline: VideoTimeline, corrections=None) -> tuple:
     """Group saved hits beneath their race and confirmed HUD subdivision."""
     entries = []
     assigned_hits = set()
+    changes = roster_events(timeline, corrections) if timeline.complete else []
     for race_index, race in enumerate(timeline.races):
         number = race_index + 1
         next_start = (timeline.races[number].start if number < len(timeline.races)
@@ -112,6 +129,9 @@ def _review_timeline_entries(timeline: VideoTimeline) -> tuple:
                                 "fall" if value["kind"] == "fall" else "hit"))
             else:
                 entries.append((seconds, "Finish", race_index, race.review_note, 1, "finish"))
+        for change in changes:
+            if change.race == number:
+                entries.append((change.seconds, change.label, race_index, change.evidence, 1, "roster"))
     extra = [event for index, event in enumerate(timeline.hit_events)
              if index not in assigned_hits]
     if extra:
@@ -196,6 +216,23 @@ class _VideoAnalysisThread(QThread):
 
     def run(self) -> None:
         try:
+            def publish(timeline):
+                self.progress.emit(copy.deepcopy(timeline))
+
+            def check_final(timeline):
+                if scan_team_layout(timeline, cancelled=self.isInterruptionRequested):
+                    publish(timeline)
+                if scan_results_checks(timeline, cancelled=self.isInterruptionRequested):
+                    publish(timeline)
+                retry_result_gaps(timeline, progress=publish, cancelled=self.isInterruptionRequested)
+                recover_missing_boards(timeline, progress=publish, cancelled=self.isInterruptionRequested)
+                if scan_final_standings(timeline, cancelled=self.isInterruptionRequested):
+                    publish(timeline)
+                    if needs_missing_board_scan(timeline):
+                        recover_missing_boards(timeline, progress=publish, cancelled=self.isInterruptionRequested)
+                if scan_roster_scores(timeline, cancelled=self.isInterruptionRequested):
+                    publish(timeline)
+
             if self.names_only:
                 capture = VideoCapture()
                 if not capture.open_file(self.source):
@@ -206,9 +243,10 @@ class _VideoAnalysisThread(QThread):
                 def updated(timeline):
                     nonlocal completed
                     completed += 1
-                    self.progress.emit(copy.deepcopy(timeline))
+                    publish(timeline)
                     self.name_progress.emit(completed, len(timeline.races))
                 refresh_names(timeline, progress=updated, cancelled=self.isInterruptionRequested)
+                check_final(timeline)
                 return
             if self.scan_only:
                 capture = VideoCapture()
@@ -219,10 +257,10 @@ class _VideoAnalysisThread(QThread):
             else:
                 timeline = analyze_video(self.source,
                                          cancelled=self.isInterruptionRequested,
-                                         progress=lambda timeline: self.progress.emit(copy.deepcopy(timeline)))
-            if timeline.complete and not self.isInterruptionRequested():
-                scan_hit_events(timeline, cancelled=self.isInterruptionRequested,
-                                progress=lambda timeline: self.progress.emit(copy.deepcopy(timeline)))
+                                         progress=publish)
+            if timeline.complete:
+                check_final(timeline)
+            finish_video_analysis(timeline, progress=publish, cancelled=self.isInterruptionRequested)
         except Exception as exc:
             self.had_error = True
             logger.exception("Video analysis failed")
@@ -272,7 +310,23 @@ class MainWindow(QMainWindow):
         self._lap_reader = HudLapReader()
         self._item_reader = HudItemReader()
 
+        self._recording_library = RecordingLibraryDialog(self, can_analyze=self._can_start_batch)
+        self._recording_library.open_recording.connect(self.open_video)
+        self._recording_library.open_race.connect(self._open_library_race)
+        self._recording_library.batch_started.connect(self._on_library_batch_started)
+        self._recording_library.batch_finished.connect(self._on_library_batch_finished)
+        self._recording_library.settled.connect(self.close)
         self._build_ui()
+        self._live_placements = PlayerPlacementsDialog(self)
+        self._review_placements = PlayerPlacementsDialog(self)
+        self._recording_table = RecordingTableDialog(self)
+        self._live_placements.correctionsChanged.connect(self._live_names_changed)
+        self._review_placements.correctionsChanged.connect(self._refresh_visible_recording_table)
+        self._review_placements.correctionsChanged.connect(lambda _path: self._render_video_timeline())
+        self._live_placements_stamp = None
+        self._placements_timer = QTimer(self)
+        self._placements_timer.timeout.connect(self._refresh_live_placements)
+        self._placements_timer.start(500)
         if not initial_video:
             self._refresh_sources()
 
@@ -380,6 +434,9 @@ class MainWindow(QMainWindow):
         capture_btn = QPushButton("Capture Frame")
         capture_btn.clicked.connect(self._on_capture)
         actionbar.addWidget(capture_btn)
+        placements_btn = QPushButton("Player Placements…")
+        placements_btn.clicked.connect(self._show_live_placements)
+        actionbar.addWidget(placements_btn)
 
         outer.addLayout(toolbar)
         outer.addLayout(actionbar)
@@ -434,6 +491,9 @@ class MainWindow(QMainWindow):
         open_btn = QPushButton("Open Video…")
         open_btn.clicked.connect(self._choose_video)
         toolbar.addWidget(open_btn)
+        library_btn = QPushButton("Recording Library…")
+        library_btn.clicked.connect(self._show_recording_library)
+        toolbar.addWidget(library_btn)
         toolbar.addWidget(QLabel("Mode:"))
         self._review_mode_combo = QComboBox()
         self._review_mode_combo.addItems(["Worldwides", "Time Trial", "Custom Room"])
@@ -443,6 +503,14 @@ class MainWindow(QMainWindow):
         self._review_filename = QLabel("No video selected")
         self._review_filename.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
         toolbar.addWidget(self._review_filename, stretch=1)
+        self._review_placements_btn = QPushButton("Player Placements…")
+        self._review_placements_btn.setEnabled(False)
+        self._review_placements_btn.clicked.connect(self._show_review_placements)
+        toolbar.addWidget(self._review_placements_btn)
+        self._review_table_btn = QPushButton("View Table")
+        self._review_table_btn.setEnabled(False)
+        self._review_table_btn.clicked.connect(self._show_recording_table)
+        toolbar.addWidget(self._review_table_btn)
         self._review_details_btn = QPushButton("Hide details")
         self._review_details_btn.clicked.connect(self._toggle_review_details)
         toolbar.addWidget(self._review_details_btn)
@@ -489,9 +557,15 @@ class MainWindow(QMainWindow):
         details_layout.setSpacing(6)
         self._timeline_list = QListWidget()
         self._timeline_list.setMinimumHeight(120)
-        self._timeline_list.setToolTip("Click a race, lap, hit, or finish to review it.")
+        self._timeline_list.setToolTip("Click a timeline entry to review its footage.")
         self._timeline_list.itemClicked.connect(self._review_timeline_item)
         details_layout.addWidget(self._timeline_list, stretch=1)
+        self._roster_evidence = QTextBrowser()
+        self._roster_evidence.setAccessibleName("Roster change evidence")
+        self._roster_evidence.setMaximumHeight(125)
+        self._roster_evidence.hide()
+        details_layout.addWidget(self._roster_evidence)
+        self._timeline_list.currentItemChanged.connect(self._show_roster_evidence)
         self._names_group = QGroupBox("Detected results (OCR)")
         self._names_group.setMinimumHeight(120)
         names_layout = QVBoxLayout(self._names_group)
@@ -558,14 +632,53 @@ class MainWindow(QMainWindow):
         self._play_btn.setEnabled(enabled)
         self._forward_three_btn.setEnabled(enabled)
         self._seek_slider.setEnabled(enabled)
-        self._analyze_btn.setEnabled(enabled and self._review_mode_combo.currentText() == "Custom Room")
+        can_analyze = self._review_mode_combo.currentText() == "Custom Room" and not self._recording_library.batch_running
+        self._analyze_btn.setEnabled(enabled and can_analyze)
         self._refresh_names_btn.setEnabled(enabled and bool(self._timeline and self._timeline.races)
-                                          and self._review_mode_combo.currentText() == "Custom Room")
+                                          and can_analyze)
 
     def _choose_video(self) -> None:
-        path, _ = QFileDialog.getOpenFileName(self, "Open gameplay video", "", "Videos (*.mp4 *.mkv *.avi *.mov *.webm);;All files (*)")
+        path, _ = QFileDialog.getOpenFileName(self, "Open gameplay video", "", VIDEO_FILTER)
         if path:
             self.open_video(path)
+
+    def _show_recording_library(self) -> None:
+        self._recording_library.show()
+        self._recording_library.refresh()
+        self._recording_library.activateWindow()
+
+    def _open_library_race(self, source: str, number: int, seconds: float) -> None:
+        current = self._capture.file_path
+        if not current or Path(current).resolve() != Path(source).resolve():
+            if not self.open_video(source):
+                return
+        self._main_tabs.setCurrentWidget(self._video_review_tab)
+        self._review_mode_combo.setCurrentText("Custom Room")
+        if not self._review_details_expanded:
+            self._toggle_review_details()
+        self._review_follow_suspended_until = time.monotonic() + 5
+        self._paused = True
+        self._play_btn.setText("Play")
+        self._show_video_names(number - 1)
+        self._seek_video(seconds)
+
+    def _can_start_batch(self) -> bool:
+        return (not self._closing and not self._retired_analysis_threads and
+                not (self._analysis_thread and self._analysis_thread.isRunning()))
+
+    def _on_library_batch_started(self) -> None:
+        self._set_playback_enabled(bool(self._capture.file_path))
+
+    def _on_library_batch_finished(self) -> None:
+        if self._closing:
+            return
+        source = self._capture.file_path
+        if source:
+            try:
+                self._accept_video_timeline(VideoTimeline.load(source, self._capture.duration))
+            except OSError:
+                logger.warning("Could not reload recording after batch analysis: %s", source, exc_info=True)
+        self._set_playback_enabled(bool(source))
 
     def _stop_video_analysis(self) -> None:
         self._queued_analysis = None
@@ -593,19 +706,22 @@ class MainWindow(QMainWindow):
                 self._start_video_analysis(names_only=names_only, scan_only=scan_only)
 
     def open_video(self, path: str) -> bool:
-        self._review_runner.invalidate()
-        self._review_display_seconds = None
-        self._stop_video_analysis()
-        self._review_position.setText("Race position: —")
-        self._review_coins.setText("Coins: —")
-        self._review_laps.setText("Lap / checkpoint: —")
-        self._review_item.setText("Item: — · Pocket: —")
-        self._review_hit.setText("Hit event: —")
-        if not self._capture.open_file(path):
-            self._set_playback_enabled(False)
-            self._analysis_progress.hide()
-            self.statusBar().showMessage(f"Could not open video: {path}")
+        capture = VideoCapture()
+        try:
+            if not capture.open_file(path) or (frame := capture.read_frame()) is None:
+                raise ValueError("No readable video frames")
+            timeline = VideoTimeline.load(path, capture.duration)
+        except (OSError, ValueError, cv2.error) as exc:
+            capture.close()
+            logger.warning("Could not open video %s: %s", path, exc)
+            self.statusBar().showMessage(f"Could not open video: {path}", 8000)
             return False
+
+        self._review_runner.invalidate()
+        self._stop_video_analysis()
+        self._capture.close()
+        self._capture = capture
+        self._timeline = timeline
         self._main_tabs.setCurrentWidget(self._video_review_tab)
         self._review_filename.setText(Path(path).name)
         width, height = self._capture.resolution
@@ -614,7 +730,6 @@ class MainWindow(QMainWindow):
             + ("\nName OCR is tuned for 1920×1080; a 1080p recording may read more clearly."
                if width < 1920 or height < 1080 else "")
         )
-        self._timeline = VideoTimeline.load(path, self._capture.duration)
         self._rendered_timeline_entries = None
         self._rendered_timeline_source = None
         self._timeline_follow_times = []
@@ -631,17 +746,20 @@ class MainWindow(QMainWindow):
         self._timer.setInterval(10)
         self._set_playback_enabled(True)
         self._playback_clock = None
-        self._paused = False
-        self._update_frame()
+        self._last_review_decode_tick = -1
         self._paused = True
         self._play_btn.setText("Play")
+        self._show_review_frame(frame, self._capture.position)
         self._render_video_timeline()
         self._on_review_mode_changed()
         self.statusBar().showMessage(f"Video: {path}")
         if self._review_mode_combo.currentText() == "Custom Room":
             if not self._timeline.complete:
                 self._start_video_analysis()
-            elif self._timeline.hit_scan_version < HIT_SCAN_VERSION:
+            elif (self._timeline.needs_team_scan or self._timeline.needs_final_card_scan
+                  or needs_roster_score_scan(self._timeline)
+                  or needs_result_gap_retry(self._timeline) or needs_missing_board_scan(self._timeline)
+                  or self._timeline.hit_scan_version < HIT_SCAN_VERSION):
                 self._start_video_analysis(scan_only=True)
         return True
 
@@ -683,6 +801,9 @@ class MainWindow(QMainWindow):
         if (self._closing or not self._capture.file_path
                 or self._review_mode_combo.currentText() != "Custom Room"):
             return
+        if self._recording_library.batch_running:
+            self.statusBar().showMessage("Recording Library batch analysis is running.", 5000)
+            return
         if self._analysis_thread and self._analysis_thread.isRunning():
             if names_only and self._analysis_thread.scan_only:
                 self._stop_video_analysis()
@@ -703,14 +824,14 @@ class MainWindow(QMainWindow):
         self._analysis_progress.setRange(0, 1000)
         self._analysis_progress.setValue(0)
         self._analysis_progress.setFormat("%p% · Refreshing names…" if names_only else
-                                          "%p% · Scanning HUD cues…" if scan_only else
+                                          "Checking saved race results…" if scan_only else
                                           "%p% analyzed · Starting…")
         self._analysis_progress.show()
         self._review_mode_combo.setEnabled(False)
         self._analyze_btn.setEnabled(False)
         self._refresh_names_btn.setEnabled(scan_only and bool(self._timeline and self._timeline.races))
         self._analysis_status.setText("Refreshing saved race names…" if names_only else
-                                      "Scanning video for hit and item cues…" if scan_only else
+                                      "Checking recorded team results and HUD cues…" if scan_only else
                                       "Analyzing video locally… You can play, pause, and seek while analysis runs.")
 
     def _on_name_progress(self, completed: int, total: int) -> None:
@@ -749,12 +870,98 @@ class MainWindow(QMainWindow):
     def _on_video_progress(self, timeline: VideoTimeline) -> None:
         if self.sender() is not None and self.sender() is not self._analysis_thread:
             return
+        self._accept_video_timeline(timeline)
+
+    def _accept_video_timeline(self, timeline: VideoTimeline) -> None:
         if timeline.source != str(Path(self._capture.file_path or ".").resolve()):
             return
         self._timeline = timeline
         self._render_video_timeline()
+        if self._review_placements.isVisible():
+            self._refresh_review_placements()
+        self._refresh_visible_recording_table()
         if self._paused:
             self._update_review_position(self._last_frame)
+
+    def _show_live_placements(self) -> None:
+        self._live_placements.show()
+        self._refresh_live_placements()
+        self._live_placements.activateWindow()
+
+    def _refresh_live_placements(self) -> None:
+        dialog = self._live_placements
+        if not dialog.isVisible():
+            return
+        directory = self._state_machine.current_match_dir
+        if directory is None:
+            self._live_placements_stamp = None
+            dialog.set_session(None, "Live View · No match tracked yet", [])
+            return
+        try:
+            stat = (directory / MATCH_FILE).stat()
+            stamp = (directory, stat.st_mtime_ns, stat.st_size)
+            if stamp == self._live_placements_stamp:
+                return
+            record = MatchRecord.load(directory)
+        except (OSError, ValueError, KeyError):
+            if not self._live_placements_stamp or self._live_placements_stamp[0] != directory:
+                dialog.set_session(None, "Live View · Waiting for the saved match", [])
+            return
+        self._live_placements_stamp = stamp
+        dialog.set_session(directory / PLAYER_CORRECTIONS_FILE, f"Live View · Match {record.match_id}",
+                           live_placement_races(record), team_rule=record.settings.teams)
+
+    def _live_names_changed(self, path: Path) -> None:
+        self._live_runner.command(self._state_machine.refresh_match_table, path.parent)
+        if self._main_tabs.currentWidget() is self._history_view:
+            self._history_view.refresh()
+
+    def _show_review_placements(self) -> None:
+        self._refresh_review_placements()
+        self._review_placements.show()
+        self._review_placements.activateWindow()
+
+    def _refresh_review_placements(self) -> None:
+        timeline = self._timeline
+        if timeline is None or self._review_mode_combo.currentText() != "Custom Room":
+            self._review_placements.set_session(None, "Video Review · Open a Custom Room recording", [])
+            return
+        self._review_placements.set_session(timeline.player_corrections_path,
+                                            f"Video Review · {Path(timeline.source).name}",
+                                            video_placement_races(timeline))
+
+    def _show_recording_table(self) -> None:
+        if (self._timeline and self._timeline.complete and
+                (self._timeline.needs_team_scan or self._timeline.needs_final_card_scan
+                 or needs_roster_score_scan(self._timeline) or needs_result_gap_retry(self._timeline)
+                 or needs_missing_board_scan(self._timeline))):
+            self._start_video_analysis(scan_only=True)
+        self._refresh_recording_table()
+        self._recording_table.show()
+        self._recording_table.activateWindow()
+
+    def _refresh_visible_recording_table(self, _path: Path | None = None) -> None:
+        if self._recording_table.isVisible():
+            self._refresh_recording_table()
+
+    def _refresh_recording_table(self) -> None:
+        timeline = self._timeline
+        if timeline is None or self._review_mode_combo.currentText() != "Custom Room":
+            self._recording_table.set_session("", [], {})
+            return
+        try:
+            corrections = load_player_corrections(timeline.player_corrections_path)
+        except (OSError, ValueError):
+            logger.warning("Could not load recording player corrections", exc_info=True)
+            corrections = {}
+        self._recording_table.set_session(
+            timeline.source, video_placement_races(timeline), corrections,
+            checking_teams=timeline.needs_team_scan,
+            audit=recording_quality(timeline, corrections)
+            if timeline.final_team_totals or timeline.final_card or timeline.rules_race_count is not None else None,
+            final=timeline.final_card, final_status=timeline.final_card_status,
+            score=score_recording(timeline, corrections), expected_races=timeline.rules_race_count,
+        )
 
     def _render_video_timeline(self) -> None:
         if not self._timeline:
@@ -792,7 +999,13 @@ class MainWindow(QMainWindow):
         preview_note = ("Course preview times are sampled; "
                         if any(race.track != "Result clip" for race in t.races) else "")
         self._analysis_status.setText(f"{state} · {len(t.races)} races · {len(t.hit_events)} hit events{resolution_note} · Click an entry to review. {preview_note}OCR results need review.")
-        entries = _review_timeline_entries(t)
+        corrections = None
+        if t.complete:
+            try:
+                corrections = load_player_corrections(t.player_corrections_path)
+            except (OSError, ValueError):
+                pass
+        entries = _review_timeline_entries(t, corrections)
         if (entries != getattr(self, "_rendered_timeline_entries", None)
                 or t.source != getattr(self, "_rendered_timeline_source", None)):
             same_source = t.source == getattr(self, "_rendered_timeline_source", None)
@@ -815,6 +1028,8 @@ class MainWindow(QMainWindow):
                 item.setSizeHint(QSize(0, 27 if kind == "race" else 22))
                 if kind == "race":
                     item.setBackground(self._timeline_list.palette().alternateBase())
+                if kind == "roster":
+                    item.setForeground(self._timeline_list.palette().link())
                 self._timeline_list.addItem(item)
                 if selected_key == (seconds, item.text()):
                     self._timeline_list.setCurrentItem(item)
@@ -905,9 +1120,18 @@ class MainWindow(QMainWindow):
         self._paused = True
         self._play_btn.setText("Play")
         seconds = item.data(Qt.ItemDataRole.UserRole)
-        if item.data(Qt.ItemDataRole.UserRole + 2) == "fall":
+        kind = item.data(Qt.ItemDataRole.UserRole + 2)
+        if kind == "fall":
             seconds = max(0, seconds - .5)
         self._seek_video(seconds)
+        if kind == "roster":
+            QTimer.singleShot(0, lambda: self._timeline_list.scrollToItem(item, QListWidget.ScrollHint.PositionAtCenter)
+                              if self._timeline_list.currentItem() is item else None)
+
+    def _show_roster_evidence(self, item: QListWidgetItem | None) -> None:
+        evidence = item.toolTip() if item and item.data(Qt.ItemDataRole.UserRole + 2) == "roster" else ""
+        self._roster_evidence.setPlainText(evidence)
+        self._roster_evidence.setVisible(bool(evidence) and self._review_mode_combo.currentText() == "Custom Room")
 
     def _follow_review_timeline(self, *, explicit_seek: bool = False) -> None:
         if (not self._timeline_follow_times or not self._timeline
@@ -951,8 +1175,14 @@ class MainWindow(QMainWindow):
 
     def _on_review_mode_changed(self, _text: str = "") -> None:
         self._review_runner.invalidate()
-        analyzing = self._analysis_thread is not None and self._analysis_thread.isRunning()
+        analyzing = (self._recording_library.batch_running or
+                     (self._analysis_thread is not None and self._analysis_thread.isRunning()))
         custom_room = self._review_mode_combo.currentText() == "Custom Room"
+        self._review_placements_btn.setEnabled(bool(self._timeline) and custom_room)
+        self._review_table_btn.setEnabled(bool(self._timeline) and custom_room)
+        if self._review_placements.isVisible():
+            self._refresh_review_placements()
+        self._refresh_visible_recording_table()
         self._update_review_position(self._last_frame)
         self._update_review_hit()
         self._analyze_btn.setEnabled(bool(self._capture.file_path) and custom_room and not analyzing)
@@ -960,9 +1190,11 @@ class MainWindow(QMainWindow):
                                           and custom_room and not analyzing)
         if not custom_room:
             self._analysis_progress.hide()
+            self._roster_evidence.hide()
             self._analysis_status.setText("Video preview available. Analysis for this mode is not implemented yet.")
         elif self._timeline:
             self._render_video_timeline()
+            self._show_roster_evidence(self._timeline_list.currentItem())
 
     def _build_settings_panel(self) -> QGroupBox:
         group = QGroupBox("Match Settings")
@@ -1792,12 +2024,17 @@ class MainWindow(QMainWindow):
         self._closing = True
         self._timer.stop()
         self._live_timer.stop()
+        self._placements_timer.stop()
+        self._live_placements.close()
+        self._review_placements.close()
+        self._recording_table.close()
+        library_stopped = self._recording_library.shutdown()
         self._stop_video_analysis()
         self._live_runner.close()
         self._review_runner.close()
         self._capture.close()
         self._live_reader.close(self._live_capture)
-        if self._retired_analysis_threads:
+        if self._retired_analysis_threads or not library_stopped:
             # Let queued Qt completion signals release active analysis safely
             # instead of blocking event processing in QThread.wait().
             self.setEnabled(False)

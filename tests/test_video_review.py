@@ -311,7 +311,8 @@ def test_analysis_cancellation_does_not_block_qt(video, tmp_path, monkeypatch, a
         if len(calls) == 1:
             entered.set()
             assert release.wait(5)
-            stale = VideoTimeline(source=str(video.resolve()), duration=4)
+            stat = video.stat()
+            stale = VideoTimeline(str(video.resolve()), stat.st_size, stat.st_mtime_ns, duration=4)
             stale.analyzed_until = 999
             thread.progress.emit(stale)
 
@@ -339,7 +340,8 @@ def test_analysis_cancellation_does_not_block_qt(video, tmp_path, monkeypatch, a
         assert old.isInterruptionRequested()
         assert window._analysis_thread is None
         loop = QEventLoop()
-        QTimer.singleShot(120, loop.quit)
+        heartbeat.timeout.connect(lambda: loop.quit() if len(beats) >= 5 else None)
+        QTimer.singleShot(1000, loop.quit)
         loop.exec()
         assert len(beats) >= 5
         assert len(calls) == 1
@@ -410,6 +412,36 @@ def test_timeline_cache_tracks_source_and_survives_reload(video, tmp_path, monke
     # A changed source must not inherit old race detections.
     video.write_bytes(video.read_bytes() + b"changed")
     assert VideoTimeline.load(str(video), 4).races == []
+
+
+def test_failed_video_open_keeps_current_review(video, tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(MainWindow, "_start_video_analysis", lambda self: None)
+    app = QApplication.instance() or QApplication([])
+    window = MainWindow(initial_video=str(video))
+    try:
+        window._timeline.races = [VideoRace(1, "Acorn Heights")]
+        window._render_video_timeline()
+        window._seek_video(2)
+        original_frame = window._last_frame
+        original_timeline = window._timeline
+
+        def unexpected_analysis_stop():
+            pytest.fail("A failed open interrupted the current analysis")
+
+        with monkeypatch.context() as failed_open:
+            failed_open.setattr(window, "_stop_video_analysis", unexpected_analysis_stop)
+            assert not window.open_video(str(tmp_path / "missing.mp4"))
+        assert window._capture.file_path == str(video)
+        assert window._timeline is original_timeline
+        assert window._last_frame is original_frame
+        assert window._review_seconds == pytest.approx(2)
+        assert window._paused and window._play_btn.isEnabled()
+        assert "Could not open video" in window.statusBar().currentMessage()
+        window._seek_video(3)
+        assert window._review_seconds == pytest.approx(3)
+    finally:
+        window.close()
 
 
 def test_open_pause_and_click_timeline_preserves_analysis(video, tmp_path, monkeypatch):
