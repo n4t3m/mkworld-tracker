@@ -205,7 +205,28 @@ def test_dark_24_player_highlighted_rank_is_read():
     result = RaceResultDetector().detect(frame, teams=True)
     assert result["type"] == "race"
     assert result["highlighted_rank"] == 3
-    assert len(dict(result["results"])[3]) >= 2
+    assert plain(dict(result["results"])[3]) == "liam"
+
+
+@pytest.mark.parametrize(("printed_rank", "rank_confidence", "expected"), [
+    (14, 92, 14),
+    (3, 33, 3),
+    (4, 33, None),
+])
+def test_dark_highlighted_rank_does_not_add_an_unreadable_name(
+    monkeypatch, printed_rank, rank_confidence, expected,
+):
+    from mktracker.detection import dark_results
+
+    frame = cv2.imread(str(Path(__file__).parent / "fixtures" / "video_analysis" /
+                           "race-results-dark-24p-highlighted-rank.jpg"))
+    monkeypatch.setattr(dark_results, "read_highlighted_row",
+                        lambda _: (printed_rank, "i fam", 12.0, rank_confidence))
+    placements = [(2, "Player"), (3, "Liam"), (4, "Other player")]
+    result = {"type": "race", "results": placements.copy(), "row_centers": {3: 173}}
+    dark_results.add_highlighted_row(result, frame)
+    assert result.get("highlighted_rank") == expected
+    assert result["results"] == placements
 
 
 def test_dark_grid_corrects_misread_highlighted_digit():

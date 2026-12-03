@@ -23,7 +23,7 @@ def has_dark_bar_contrast(frame: np.ndarray) -> bool:
 
 
 def _ocr(cell: np.ndarray, *, digits: bool = False, otsu: bool = False,
-         bright: bool = False) -> tuple[str, float]:
+         bright: bool = False, trim_right: bool = False) -> tuple[str, float]:
     hsv = cv2.cvtColor(cell, cv2.COLOR_BGR2HSV)
     if otsu:
         binary = cv2.threshold(hsv[:, :, 2], 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)[1]
@@ -35,6 +35,13 @@ def _ocr(cell: np.ndarray, *, digits: bool = False, otsu: bool = False,
         # White lettering stays legible on both dark bars and the yellow
         # highlighted player bar; a brightness-only mask loses that name.
         binary = ((hsv[:, :, 1] < 95) & (hsv[:, :, 2] > 180)).astype(np.uint8) * 255
+    if trim_right:
+        height = binary.shape[0]
+        ink = np.flatnonzero(np.count_nonzero(binary, axis=0) >= max(1, round(height * .04)))
+        if ink.size:
+            right = ink[-1] + 1 + round(height * .2)
+            cell = cell[:, :right]
+            binary = binary[:, :right]
     binary = cv2.resize(binary, None, fx=3, fy=3, interpolation=cv2.INTER_CUBIC)
     config = "--psm 7" + (" -c tessedit_char_whitelist=0123456789" if digits else "")
     data = pytesseract.image_to_data(binary, config=config, output_type=pytesseract.Output.DICT)
@@ -121,7 +128,7 @@ def _highlighted_rank(frame: np.ndarray, band: tuple[int, int], reader=None) -> 
 
 @screen_reader
 def read_highlighted_row(frame: np.ndarray) -> tuple[int, str, float, float] | None:
-    """Read the yellow player row, which can stay pinned during scrolling."""
+    """Read the rank and name separately on the yellow player row."""
     band = _highlighted_band(frame)
     if band is None:
         return None
@@ -131,9 +138,12 @@ def read_highlighted_row(frame: np.ndarray) -> tuple[int, str, float, float] | N
     if read is None:
         return None
     rank, rank_confidence = read
-    name, confidence = _ocr(frame[a:b, int(w*.66):int(w*.83)])
+    name_cell = frame[a:b, int(w*.66):int(w*.83)]
+    name, confidence = _ocr(name_cell)
     if len(name) < 2 or confidence < 20:
-        return None
+        retry, retry_confidence = _ocr(name_cell, bright=True, trim_right=True)
+        if len(retry) >= 2 and retry_confidence >= 50:
+            name, confidence = retry, retry_confidence
     return rank, name, confidence, rank_confidence
 
 
@@ -145,6 +155,7 @@ def add_highlighted_row(result: dict, frame: np.ndarray) -> dict:
     if highlighted is None:
         return result
     rank, name, confidence, rank_confidence = highlighted
+    has_name = len(name) >= 2 and confidence >= 20
     centers = result.get("row_centers", {})
     band = _highlighted_band(frame)
     source = "ocr_confident" if rank_confidence >= 65 else "ocr"
@@ -152,12 +163,14 @@ def add_highlighted_row(result: dict, frame: np.ndarray) -> dict:
         middle = (band[0] + band[1]) / 2
         nearest = min(centers, key=lambda candidate: abs(centers[candidate] - middle))
         if (abs(centers[nearest] - middle) <= frame.shape[0] * .035
-                and (nearest == rank or rank_confidence < 65)):
+                and (nearest == rank or (has_name and rank_confidence < 65))):
             rank = nearest
             source = "grid"
+    if not has_name and source == "ocr":
+        return result
     result["highlighted_rank"] = rank
     result["highlighted_rank_source"] = source
-    if rank not in {placement for placement, _ in result["results"]}:
+    if has_name and rank not in {placement for placement, _ in result["results"]}:
         result["results"].append((rank, name))
         result["results"].sort()
         result.setdefault("confidences", {})[rank] = confidence
