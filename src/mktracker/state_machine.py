@@ -281,6 +281,14 @@ class _FinalCardRead:
     done: Event = dataclasses.field(default_factory=Event)
 
 
+@dataclasses.dataclass
+class _RaceResultPrefetch:
+    rank_only: bool = False
+    prefetched: dict[int, tuple[dict, dict | None]] = dataclasses.field(default_factory=dict)
+    grace_started: bool = False
+    busy: Event = dataclasses.field(default_factory=Event)
+
+
 class GameStateMachine:
     """Orchestrates detection across game states.
 
@@ -351,6 +359,7 @@ class GameStateMachine:
         self._colored_results_seen = False
         self._colored_result_absent_since: float | None = None
         self._result_frames: list[np.ndarray] = []
+        self._race_result_prefetch: _RaceResultPrefetch | None = None
         self._model_pre_result_frames: collections.deque[np.ndarray] = collections.deque(
             maxlen=20,
         )
@@ -475,6 +484,7 @@ class GameStateMachine:
         self._colored_results_seen = False
         self._colored_result_absent_since = None
         self._result_frames = []
+        self._race_result_prefetch = None
         self._model_pre_result_frames.clear()
         self._pre_results_buffer.clear()
         self._pre_results_dumped = False
@@ -501,6 +511,7 @@ class GameStateMachine:
     def close(self) -> None:
         """Release persistent local OCR workers when Live View shuts down."""
         self._stop_final_card_capture()
+        self._race_result_prefetch = None
         if self._name_model is not None:
             self._name_model.close()
         if self._color_name_model is not None:
@@ -765,6 +776,7 @@ class GameStateMachine:
         self._colored_results_seen = False
         self._colored_result_absent_since = None
         self._result_frames = []
+        self._race_result_prefetch = None
         self._model_pre_result_frames.clear()
         self._pre_results_buffer.clear()
         self._pre_results_dumped = False
@@ -908,7 +920,9 @@ class GameStateMachine:
         """Collect result frames using a lightweight bar and +points check."""
         teams = self._match_settings.teams if self._match_settings else None
         colored_local = local_only and teams in TEAM_COLOR_ORDER
-        if colored_local and self._expected_result_size() == 12:
+        expected = self._expected_result_size()
+        small_team_board = colored_local and expected == 12
+        if small_team_board:
             has_results = self._result_detector.has_colored_race_results(
                 frame, min_rows=3 if self._seen_race_results else 6,
             )
@@ -929,6 +943,11 @@ class GameStateMachine:
             self._seen_race_results = True
             self._result_frames.append(frame.copy())
             frame_num = len(self._result_frames)
+            if frame_num == 1 and self._colored_results_seen and teams in TEAM_COLOR_ORDER:
+                if expected == 24:
+                    self._start_first_result_read(self._result_frames[0], rank_only=True)
+                elif expected == 12 and teams == "Two Teams":
+                    self._start_first_result_read(self._result_frames[0])
             if not local_only:
                 self._save_race_frame(frame, len(self._races), f"placement_{frame_num:02d}")
             logger.debug(
@@ -946,6 +965,7 @@ class GameStateMachine:
                 # 12p VOD, then return 2.5 seconds later. Wait for a sustained
                 # absence before finalizing the board.
                 if now - self._colored_result_absent_since < 3.0:
+                    self._start_grace_result_read(local_only)
                     return
             if self.debug_mode and self._post_results_count < _DEBUG_PLACEMENT_CONTEXT:
                 self._post_results_count += 1
@@ -970,6 +990,81 @@ class GameStateMachine:
             # solely for the local model; Gemini still receives its original
             # result-frame list.
             self._model_pre_result_frames.append(frame.copy())
+
+    def _start_first_result_read(self, frame: np.ndarray, *, rank_only: bool = False) -> None:
+        """Read the first buffered board in parallel with frame collection."""
+        reader = self._race_result_model
+        if reader is None or reader.disabled:
+            return
+        read = self._race_result_prefetch = _RaceResultPrefetch(rank_only)
+        self._dispatch_result_prefetch(read, (frame,))
+
+    def _start_grace_result_read(self, local_only: bool) -> None:
+        """Use the board-close grace period to read the likely first samples."""
+        read = self._race_result_prefetch
+        if read is None or read.grace_started or read.busy.is_set():
+            return
+        read.grace_started = True
+        self._dispatch_result_prefetch(read, tuple(self._result_frames), grace_local=local_only)
+
+    def _dispatch_result_prefetch(
+        self, read: _RaceResultPrefetch, frames: tuple[np.ndarray, ...], *, grace_local: bool | None = None,
+    ) -> None:
+        read.busy.set()
+        threading.Thread(
+            target=self._prefetch_result_frames, args=(read, frames, grace_local),
+            name=f"race-{len(self._races)}-prefetch-results", daemon=True,
+        ).start()
+
+    def _prefetch_result_frames(
+        self, read: _RaceResultPrefetch, frames: tuple[np.ndarray, ...], grace_local: bool | None = None,
+    ) -> None:
+        try:
+            if grace_local is not None:
+                selected = self._select_result_frames(
+                    frames, None, 20 if read.rank_only else 12, preserve_start=read.rank_only,
+                )
+                if grace_local and not read.rank_only:
+                    selected = self._prefer_full_team_frames(selected)
+                # Limit work while the final frame selection is still unknown.
+                limit = 4 if read.rank_only else 2
+                frames = tuple(frame for _, frame in selected[:limit])
+            for frame in frames:
+                if self._race_result_prefetch is not read:
+                    break
+                if id(frame) not in read.prefetched and not self._prefetch_result_frame(read, frame):
+                    break
+        finally:
+            read.busy.clear()
+
+    def _prefetch_result_frame(self, read: _RaceResultPrefetch, frame: np.ndarray) -> bool:
+        reader = self._race_result_model
+        if reader is None or not self._race_result_model_lock.acquire(blocking=False):
+            return False
+        try:
+            if reader.disabled or self._race_result_prefetch is not read:
+                return False
+            try:
+                if read.rank_only:
+                    from mktracker.detection.team_results import _bands
+                    if len(_bands(frame)) < 3:
+                        return True
+                grid = self._result_detector.detect(
+                    frame, teams=True, model_only=True, color_model=reader, rank_only=read.rank_only,
+                )
+                if grid and grid.get("type") == "race":
+                    result = None if read.rank_only else reader.read(frame, grid)
+                    if not reader.disabled:
+                        read.prefetched[id(frame)] = grid, result
+                return not reader.disabled
+            except Exception:
+                logger.debug("Early race result read failed", exc_info=True)
+                return False
+            finally:
+                # A failed speculative request cannot disable the regular reader.
+                reader.disabled = False
+        finally:
+            self._race_result_model_lock.release()
 
     def _handle_reading_results_ocr(self, frame: np.ndarray) -> None:
         """Original OCR-based race results reading."""
@@ -1525,6 +1620,8 @@ class GameStateMachine:
         if self._result_frames or (local_only and self._model_pre_result_frames):
             frames = self._result_frames
             self._result_frames = []
+            prefetch = self._race_result_prefetch
+            self._race_result_prefetch = None
             pre_frames = list(self._model_pre_result_frames)
             self._model_pre_result_frames.clear()
             race_index = len(self._races) - 1
@@ -1555,7 +1652,8 @@ class GameStateMachine:
                     args=(frames, race_index, self._match_seq,
                           self._match_dir, race_log_dir, roster, teams_setting),
                     kwargs={"local_only": local_only, "pre_frames": pre_frames,
-                            "previous_teams": previous_teams, "expected_players": expected},
+                            "previous_teams": previous_teams, "expected_players": expected,
+                            "prefetch": prefetch},
                     name=f"race-{race_num}-model-results", daemon=True,
                 )
                 if local_only:
@@ -1617,6 +1715,7 @@ class GameStateMachine:
         teams_setting: str = "Two Teams",
         *, local_only: bool = False, pre_frames: list[np.ndarray] | None = None,
         previous_teams: dict[str, str] | None = None, expected_players: int | None = None,
+        prefetch: _RaceResultPrefetch | None = None,
     ) -> None:
         """Read collected team frames without blocking Live View."""
         race_num = race_index + 1
@@ -1641,10 +1740,14 @@ class GameStateMachine:
                         # assigning teams from names or invoking legacy OCR.
                         if len(_bands(frame)) < 3:
                             continue
-                        grid = self._result_detector.detect(
-                            frame, teams=True, model_only=True,
-                            color_model=reader, rank_only=True,
-                        )
+                        cached = prefetch.prefetched.get(id(frame)) if prefetch and prefetch.rank_only else None
+                        if cached is None:
+                            grid = self._result_detector.detect(
+                                frame, teams=True, model_only=True,
+                                color_model=reader, rank_only=True,
+                            )
+                        else:
+                            grid, _ = cached
                         if grid and grid.get("type") == "race":
                             candidates.append((frame_id, frame, grid))
                     remaining = {rank: 2 for rank in range(1, 25)}
@@ -1665,10 +1768,8 @@ class GameStateMachine:
                     if not local_only and any(remaining.values()):
                         ordered = []
                 elif local_only:
-                    from mktracker.detection.team_results import _bands
                     ordered = [(frame_id, frame, None)
-                               for frame_id, frame in sorted(
-                                   selected, key=lambda item: len(_bands(item[1])), reverse=True)]
+                               for frame_id, frame in self._prefer_full_team_frames(selected)]
                 else:
                     ordered = [(frame_id, frame, None)
                                for frame_id, frame in selected]
@@ -1677,6 +1778,11 @@ class GameStateMachine:
                 missing = set(range(1, player_count + 1))
                 for frame_id, frame, grid in ordered:
                     recover_missing = local_only and player_count == 12 and full_reads >= 4
+                    cached_result = None
+                    if prefetch is not None and not prefetch.rank_only and not recover_missing and grid is None:
+                        cached = prefetch.prefetched.get(id(frame))
+                        if cached is not None:
+                            grid, cached_result = cached
                     if grid is None:
                         grid = self._result_detector.detect(
                             frame, teams=True, model_only=True,
@@ -1695,7 +1801,7 @@ class GameStateMachine:
                         grid = {**grid, "row_centers": centers}
                     else:
                         full_reads += 1
-                    result = reader.read(frame, grid)
+                    result = reader.read(frame, grid) if cached_result is None else cached_result
                     if local_only:
                         result = {**result, "results": [(place, name) for place, name in result["results"]
                                                         if 1 <= place <= player_count]}
@@ -1797,15 +1903,20 @@ class GameStateMachine:
         )
 
     @staticmethod
+    def _prefer_full_team_frames(selected: list[tuple[int, np.ndarray]]) -> list[tuple[int, np.ndarray]]:
+        from mktracker.detection.team_results import _bands
+        return sorted(selected, key=lambda item: len(_bands(item[1])), reverse=True)
+
+    @staticmethod
     def _select_result_frames(
-        frames: list[np.ndarray], pre_frames: list[np.ndarray] | None,
+        frames: list[np.ndarray] | tuple[np.ndarray, ...], pre_frames: list[np.ndarray] | None,
         budget: int, *, preserve_start: bool,
     ) -> list[tuple[int, np.ndarray]]:
         # The leading rows of the scroll may appear only briefly. Keep the
         # first samples at capture cadence before subsampling the long hold.
         leading = min(len(frames), 12) if preserve_start else 0
         stride = max(1, (len(frames) - leading + budget - 1) // budget)
-        selected = frames[:leading] + frames[leading::stride]
+        selected = [*frames[:leading], *frames[leading::stride]]
         if frames and selected[-1] is not frames[-1]:
             selected.append(frames[-1])
         return list(enumerate([*(pre_frames or []), *selected]))

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import numpy as np
+import pytest
 
 import mktracker.state_machine as state_machine_module
 import mktracker.detection.team_results as team_results_module
@@ -243,11 +244,13 @@ def test_dark_24p_finalise_dispatches_prebuffer_without_changing_gemini_frames(
     assert list(machine._model_pre_result_frames) == []
 
 
-def test_four_team_24p_model_combines_scrolling_halves(monkeypatch):
+@pytest.mark.parametrize("early", [False, True])
+def test_four_team_24p_model_combines_scrolling_halves(monkeypatch, early):
     roster = [f"Player {index}" for index in range(1, 25)]
     colors = ("red", "blue", "yellow", "green")
     machine = GameStateMachine()
     machine._races = [RaceInfo("Track", tuple(roster))]
+    detected = []
 
     class TeamReader:
         disabled = False
@@ -264,6 +267,7 @@ def test_four_team_24p_model_combines_scrolling_halves(monkeypatch):
         def detect(frame, **kwargs):
             assert kwargs["model_only"] is True
             assert kwargs["rank_only"] is True
+            detected.append(int(frame[0, 0, 0]))
             ranks = (range(1, 13) if frame[0, 0, 0] in (1, 3)
                      else range(13, 25))
             return {"type": "race", "results": [],
@@ -281,8 +285,13 @@ def test_four_team_24p_model_combines_scrolling_halves(monkeypatch):
                             AssertionError("Gemini called")))
     frames = [np.full((4, 4, 3), value, dtype=np.uint8)
               for value in (1, 2, 3, 4)]
+    prefetch = None
+    if early:
+        prefetch = machine._race_result_prefetch = state_machine_module._RaceResultPrefetch(rank_only=True)
+        machine._prefetch_result_frames(prefetch, tuple(frames), grace_local=False)
     machine._read_keyed_race_results_model(
-        frames, 0, machine._match_seq, None, None, roster, "Four Teams")
+        frames, 0, machine._match_seq, None, None, roster, "Four Teams", prefetch=prefetch)
+    assert detected == [1, 2, 3, 4]
     race = machine._races[0]
     assert race.placements == tuple(enumerate(roster, 1))
     assert race.local_results["mode"] == "four_teams"

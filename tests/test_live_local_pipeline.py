@@ -87,6 +87,8 @@ def test_local_team_results_wait_for_board_and_discard_ranks_outside_roster(monk
     monkeypatch.setattr(live, "load_api_key", lambda: "")
     monkeypatch.setattr(machine, "_save_match_record", lambda: None)
     monkeypatch.setattr(machine, "_notify_race_results", lambda _index: None)
+    early_frames = []
+    monkeypatch.setattr(machine, "_start_first_result_read", early_frames.append)
 
     def reject_gemini(*_args, **_kwargs):
         raise AssertionError("Local result reads must not require Gemini")
@@ -106,6 +108,7 @@ def test_local_team_results_wait_for_board_and_discard_ranks_outside_roster(monk
     machine._handle_reading_results(frame + 2)
     machine._handle_reading_results(frame + 3)
     assert detector.expensive_reads == 0
+    assert len(early_frames) == 1 and early_frames[0] is machine._result_frames[0]
     machine._read_keyed_race_results_model(
         machine._result_frames, 0, machine._match_seq, None, None, names[:-1],
         local_only=True,
@@ -113,6 +116,50 @@ def test_local_team_results_wait_for_board_and_discard_ranks_outside_roster(monk
     race = machine.races[0]
     assert race.placements == tuple(placements)
     assert race.local_results is not None
+
+
+@pytest.mark.parametrize("early_read_fails", [False, True])
+def test_early_result_read_preserves_final_votes_and_can_retry(early_read_fails, monkeypatch):
+    machine = live.GameStateMachine()
+    frames = [np.full((4, 4, 3), value, dtype=np.uint8) for value in range(1, 4)]
+    names = [f"Player {rank}" for rank in range(1, 13)]
+    placements = list(enumerate(names, 1))
+    decoded = []
+
+    class Reader:
+        disabled = False
+
+        def read(self, frame, grid):
+            decoded.append(int(frame[0, 0, 0]))
+            if early_read_fails and len(decoded) == 1:
+                self.disabled = True
+                return grid
+            return {**grid, "results": placements, "confidences": dict.fromkeys(range(1, 13), 99)}
+
+    def detect(_frame, **_kwargs):
+        return {"type": "race", "row_centers": dict(enumerate(range(12), 1)),
+                "team_colors": {rank: "red" if rank <= 6 else "blue" for rank in range(1, 13)}}
+
+    machine._race_result_model = Reader()
+    monkeypatch.setattr(machine._result_detector, "detect", detect)
+    stores = []
+    monkeypatch.setattr(machine, "_store_local_keyed_race_results",
+                        lambda *args, **kwargs: stores.append((args, kwargs)))
+    read = machine._race_result_prefetch = live._RaceResultPrefetch()
+    machine._prefetch_result_frames(read, tuple(frames), grace_local=True)
+    assert stores == []
+    assert (id(frames[0]) not in read.prefetched) == early_read_fails
+    machine._read_keyed_race_results_model(
+        frames, 0, machine._match_seq, None, None, names,
+        local_only=True, expected_players=12, prefetch=read,
+    )
+    assert decoded == ([1, 1, 2] if early_read_fails else [1, 2])
+    raced = stores.pop()
+    machine._read_keyed_race_results_model(
+        frames, 0, machine._match_seq, None, None, names,
+        local_only=True, expected_players=12,
+    )
+    assert stores == [raced]
 
 
 def test_late_preview_does_not_change_the_reader_mid_board(monkeypatch):
