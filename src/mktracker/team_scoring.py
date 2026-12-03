@@ -8,7 +8,7 @@ logic that the history view already displays.
 from __future__ import annotations
 
 from collections import Counter
-from dataclasses import replace
+from dataclasses import dataclass, replace
 import unicodedata
 
 from mktracker.match_record import (
@@ -271,6 +271,13 @@ def assign_tag(name: str, known_tags: set[str]) -> str | None:
     return None
 
 
+@dataclass(frozen=True)
+class RaceTeamResult:
+    name: str
+    points: int
+    positions: tuple[int, ...]
+
+
 def race_team_scores(
     race: RaceRecord, settings: MatchSettingsRecord,
 ) -> list[tuple[str, int]] | None:
@@ -318,9 +325,11 @@ def race_team_scores(
             scores.append((team.name or f"Team {i + 1}", pts))
         return scores
 
-    if not race.placements:
-        return None
+    results = _tagged_race_results(race, team_count)
+    return [(team.name, team.points) for team in results] if results else None
 
+
+def _tagged_race_results(race: RaceRecord, team_count: int) -> list[RaceTeamResult]:
     tag_counts: dict[str, Counter] = {}
     for p in race.placements:
         space = p.name.find(" ")
@@ -329,22 +338,28 @@ def race_team_scores(
             tag_counts.setdefault(tag.casefold(), Counter())[tag] += 1
     spaced_tags = {spellings.most_common(1)[0][0] for spellings in tag_counts.values()}
     if len(spaced_tags) < team_count:
-        return None
+        return []
 
     buckets: dict[str, int] = {tag: 0 for tag in spaced_tags}
+    positions: dict[str, list[int]] = {tag: [] for tag in spaced_tags}
+    player_count = race_player_count(race)
     for p in race.placements:
         tag = assign_tag(p.name, spaced_tags)
         points = points_for_place(p.place, player_count)
         if tag is None:
             if points == 0:
                 continue
-            return None
+            return []
         buckets[tag] += points
+        positions[tag].append(p.place)
 
     nonzero = {t: pts for t, pts in buckets.items() if pts > 0}
     if len(nonzero) != team_count:
-        return None
-    return sorted(nonzero.items(), key=lambda kv: kv[1], reverse=True)
+        return []
+    return [
+        RaceTeamResult(tag, points, tuple(sorted(positions[tag])))
+        for tag, points in sorted(nonzero.items(), key=lambda item: -item[1])
+    ]
 
 
 def race_for_scoring(race: RaceRecord, settings: MatchSettingsRecord) -> RaceRecord:
@@ -397,20 +412,38 @@ def _team_key(label: str) -> str:
     return unicodedata.normalize("NFKC", label).strip().casefold()
 
 
-def match_team_scores(
+@dataclass(frozen=True)
+class ScoredTeamRace:
+    course: str | None
+    teams: dict[str, RaceTeamResult]
+
+
+@dataclass(frozen=True)
+class MatchTeamProgress:
+    labels: dict[str, str]
+    totals: dict[str, int]
+    races: dict[int, ScoredTeamRace]
+
+    @property
+    def scores(self) -> list[tuple[str, int]]:
+        return sorted(((self.labels[key], points) for key, points in self.totals.items()),
+                      key=lambda row: -row[1])
+
+
+def match_team_progress(
     record: MatchRecord, team_tags: dict[str, str] | None = None,
-) -> tuple[list[tuple[str, int]], set[int]]:
-    """Sum complete, comparable race boards using team colors or stable tags."""
+) -> MatchTeamProgress:
+    """Track complete, comparable race boards using team colors or stable tags."""
     colors = TEAM_COLOR_ORDER.get(record.settings.teams)
     if not colors:
-        return [], set()
+        return MatchTeamProgress({}, {}, {})
     team_tags = team_tags or {}
 
     color_keys = set(colors)
     unnamed_teams = {"", *(f"team {i + 1}" for i in range(len(colors)))}
     aliases = {color: {color} for color in colors}
     tags = {color: Counter[str]() for color in colors}
-    boards = {}
+    boards: dict[int, tuple[bool, ScoredTeamRace]] = {}
     for race in record.races:
         race = race_for_scoring(race, record.settings)
         if race.race_number in boards or not 1 <= race.race_number <= record.settings.race_count:
@@ -424,8 +457,17 @@ def match_team_scores(
         if teams and (len(teams) != len(colors) or any(not team.players for team in teams)
                       or sorted(player.place for team in teams for player in team.players) != ranks):
             continue
-        points = race_team_scores(race, record.settings)
-        if not points or len(points) != len(colors):
+        if teams:
+            points = race_team_scores(race, record.settings) or []
+            results = [
+                RaceTeamResult(
+                    team.tag or team.name or "", score, tuple(sorted(p.place for p in team.players)),
+                )
+                for team, (_, score) in zip(teams, points)
+            ]
+        else:
+            results = _tagged_race_results(race, len(colors))
+        if len(results) != len(colors):
             continue
 
         team_colors = {team.color for team in teams if team.color}
@@ -437,7 +479,9 @@ def match_team_scores(
             ):
                 continue
             boards[race.race_number] = (
-                True, {team.color: (team.color.title(), score) for team, (_, score) in zip(teams, points)}
+                True, ScoredTeamRace(race.track_name, {
+                    team.color: result for team, result in zip(teams, results)
+                }),
             )
             for team in teams:
                 if team.tag and _team_key(team.tag) != team.color:
@@ -449,15 +493,14 @@ def match_team_scores(
                         aliases.setdefault(_team_key(label), set()).add(team.color)
             continue
 
-        labels = [team.tag or team.name for team in teams] if teams else [name for name, _ in points]
-        if any(not label or _team_key(label) in unnamed_teams for label in labels):
+        if any(not result.name or _team_key(result.name) in unnamed_teams for result in results):
             continue
-        entries = {_team_key(label): (label, score) for label, (_, score) in zip(labels, points)}
+        entries = {_team_key(result.name): result for result in results}
         if len(entries) == len(colors):
-            boards[race.race_number] = (False, entries)
+            boards[race.race_number] = (False, ScoredTeamRace(race.track_name, entries))
 
     if not boards:
-        return [], set()
+        return MatchTeamProgress({}, {}, {})
     use_colors = any(colored for colored, _ in boards.values())
     if use_colors:
         labels_by_key = {}
@@ -466,16 +509,17 @@ def match_team_scores(
                         if aliases[_team_key(label)] == {color}), None)
             labels_by_key[color] = team_tags.get(color) or tag or color.title()
     else:
-        key_sets = Counter(frozenset(entries) for _, entries in boards.values())
+        key_sets = Counter(frozenset(board.teams) for _, board in boards.values())
         keys, _ = key_sets.most_common(1)[0]
         labels_by_key = {
-            key: team_tags.get(key, label) for _, entries in boards.values() if entries.keys() == keys
-            for key, (label, _) in entries.items()
+            key: team_tags.get(key, result.name) for _, board in boards.values() if board.teams.keys() == keys
+            for key, result in board.teams.items()
         }
 
     totals = dict.fromkeys(labels_by_key, 0)
-    counted = set()
-    for number, (colored, entries) in boards.items():
+    counted = {}
+    for number, (colored, board) in boards.items():
+        entries = board.teams
         if use_colors and not colored:
             matched = [aliases.get(key, ()) for key in entries]
             if any(len(options) != 1 for options in matched):
@@ -483,8 +527,14 @@ def match_team_scores(
             entries = {next(iter(options)): entry for options, entry in zip(matched, entries.values())}
         if entries.keys() != totals.keys():
             continue
-        for key, (_, score) in entries.items():
-            totals[key] += score
-        counted.add(number)
-    return sorted(((labels_by_key[key], points) for key, points in totals.items()),
-                  key=lambda row: -row[1]), counted
+        for key, result in entries.items():
+            totals[key] += result.points
+        counted[number] = ScoredTeamRace(board.course, entries)
+    return MatchTeamProgress(labels_by_key, totals, counted)
+
+
+def match_team_scores(
+    record: MatchRecord, team_tags: dict[str, str] | None = None,
+) -> tuple[list[tuple[str, int]], set[int]]:
+    progress = match_team_progress(record, team_tags)
+    return progress.scores, set(progress.races)

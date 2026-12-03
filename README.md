@@ -58,6 +58,11 @@ Match start — posts the detected match settings along with a snapshot of the r
 
 Race results — Team matches post the cumulative scores, the match leader or tie, and the number of races scored. Each update includes that race's result and placements below the match standings. Pending or unverified races are called out in the update.
 
+In two-team matches with recognized team colors, the embed also shows the
+cumulative point difference and a chronological race history. The history
+uses the Red team's display tag as its reference throughout the match and
+shows the point swing, Red's finishing positions, and course for each race.
+
 In Live View’s **Player Placements**, **Edit Team Tags** lets you set a
 display tag for each game color. Saved tags and player name edits appear in
 future race updates and on the final results table when the team or player

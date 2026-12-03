@@ -45,7 +45,8 @@ from mktracker.discord_webhook import (
     send_message,
 )
 from mktracker.team_scoring import (
-    MK_POINTS_11P, TEAM_COLOR_ORDER, local_final_standings, local_race_teams, match_team_scores,
+    MK_POINTS_11P, TEAM_COLOR_ORDER, MatchTeamProgress, local_final_standings, local_race_teams,
+    match_team_progress, match_team_scores,
     name_without_team_tag, race_for_scoring, race_team_scores,
 )
 from mktracker.gemini_client import load_api_key
@@ -138,6 +139,50 @@ def _team_lead(ranked: list[tuple[str, int]], *, final: bool = False) -> str:
 
 def _team_score_lines(ranked: list[tuple[str, int]]) -> str:
     return "\n".join(f"**{name}** — {points} pts" for name, points in ranked)
+
+
+def _add_race_history(
+    embed: dict, progress: MatchTeamProgress, courses: dict[int, str | None], through: int,
+) -> None:
+    """List completed races from Red's perspective, with gaps for pending boards."""
+    heading = f"Race history · {progress.labels['red']}"[:256]
+    fields = embed["fields"]
+    remaining = 6000 - (
+        len(embed["title"]) + len(embed["description"]) + len(embed["footer"]["text"])
+        + sum(len(field["name"]) + len(field["value"]) for field in fields)
+    )
+
+    def add_field(rows: list[str]) -> None:
+        fields.insert(-1, {"name": heading, "value": "```\n" + "\n".join(rows) + "\n```", "inline": False})
+
+    rows: list[str] = []
+    size = 8  # Opening and closing code fences, each with a newline.
+    for number in range(1, through + 1):
+        if race := progress.races.get(number):
+            red, blue = race.teams["red"], race.teams["blue"]
+            positions = ",".join(map(str, red.positions))
+            row = f"{number:>2}: {red.points - blue.points:+3d} | {positions}"
+            course = race.course
+        else:
+            row = f"{number:>2}: Pending"
+            course = courses.get(number)
+        if course:
+            course = " ".join(course.replace("`", "'").split())
+            row += f"\n    ({course[:40]})"
+
+        if rows and size + 1 + len(row) > min(1024, remaining - len(heading)):
+            add_field(rows)
+            remaining -= len(heading) + size
+            heading = "Race history (continued)"
+            rows = []
+            size = 8
+        if len(fields) >= 25 or size + len(row) > remaining - len(heading):
+            break
+        size += len(row) + bool(rows)
+        rows.append(row)
+
+    if rows:
+        add_field(rows)
 
 
 def _load_track_icon_bytes(track_name: str | None) -> tuple[str, bytes] | None:
@@ -2858,10 +2903,13 @@ class GameStateMachine:
                 color = identities.group_color(groups[name]) if name in groups else identities.label_color(name)
                 if color in team_tags:
                     team_labels[name] = team_tags[color]
-        cumulative, counted = match_team_scores(record, team_tags)
+        team_progress = match_team_progress(record, team_tags)
+        cumulative, counted = team_progress.scores, set(team_progress.races)
+        two_team_history = set(team_progress.totals) == {"red", "blue"}
         latest_result = max((item.race_number for item in record.races if item.placements), default=race_number)
         finished = len(record.races) - (self._state is GameState.WAITING_FOR_RACE_END)
         through = min(total_races, max(latest_result, finished))
+        courses = {item.race_number: item.track_name for item in record.races}
         missing = through - len(counted)
         progress = f"**Match standings · {len(counted)} / {total_races} races scored**"
         if cumulative:
@@ -2874,6 +2922,9 @@ class GameStateMachine:
                 if cumulative[0][1] > cumulative[1][1]:
                     title = f"🏆 {cumulative[0][0]} wins"
             description = f"{progress}\n{_team_score_lines(cumulative)}"
+            if two_team_history:
+                difference = team_progress.totals["red"] - team_progress.totals["blue"]
+                description += f"\n**Difference · {team_progress.labels['red']}** — {difference:+} pts"
         else:
             title = "Match standings pending"
             description = f"{progress}\nWaiting for comparable team results."
@@ -2925,6 +2976,8 @@ class GameStateMachine:
             if race is not observed_race and race.disconnect:
                 name = player_names.get(12, race.disconnect.name)
                 embed["description"] += f"\n\nIncluding DC points for {name} · 1 point"
+            if two_team_history:
+                _add_race_history(embed, team_progress, courses, through)
             ok, msg = send_message(
                 url, embeds=[embed], username="MKWorld Tracker", files=files,
             )

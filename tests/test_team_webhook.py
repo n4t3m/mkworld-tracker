@@ -80,9 +80,63 @@ def test_current_match_leader_is_primary_and_late_results_update_the_latest_scor
     assert "Through race 3 · 1 pending or unverified" in early["description"]
     assert early["fields"][0]["name"].startswith("Race 3 / 12")
     assert early["fields"][0]["value"] == "BLUX won the race by 2 points"
+    assert "**Difference · REDX** — +38 pts" in early["description"]
+    early_history = early["fields"][-2]
+    assert early_history["name"] == "Race history · REDX"
+    assert " 1: +40 | 1,2,3,4,5,6\n    (Acorn Heights)" in early_history["value"]
+    assert " 2: Pending\n    (Whistlestop Summit)" in early_history["value"]
+    assert " 3:  -2 | 1,3,6,9,10,12" in early_history["value"]
     assert "3 / 12 races scored" in late["description"]
     assert "**REDX** — 162 pts\n**BLUX** — 84 pts" in late["description"]
     assert late["fields"][0]["name"].startswith("Race 2 / 12")
+    assert " 2: +40 | 1,2,3,4,5,6" in late["fields"][-2]["value"]
+    assert "Pending" not in late["fields"][-2]["value"]
+
+
+def test_race_history_keeps_red_perspective_when_blue_leads(notifications, monkeypatch):
+    machine, sent, workers = notifications
+    first = board(1, range(1, 7))
+    second = replace(board(2, range(7, 13)), teams=None)
+    third = board(3, range(7, 13))
+    record = match([first, second])
+    monkeypatch.setattr(machine, "_build_match_record", lambda: record)
+    machine._notify_race_results(1)
+    record.races.append(third)
+    machine._notify_race_results(2)
+    workers.pop()()
+
+    tied, leading = [payload["embeds"][0] for payload in sent]
+    assert "**Difference · REDX** — +0 pts" in tied["description"]
+    assert "BLUX leads by 40 points" in leading["title"]
+    assert "**Difference · REDX** — -40 pts" in leading["description"]
+    history = leading["fields"][-2]
+    assert history["name"] == "Race history · REDX"
+    assert " 2: -40 | 7,8,9,10,11,12" in history["value"]
+    assert " 3: -40 | 7,8,9,10,11,12" in history["value"]
+
+
+def test_race_history_fits_discord_for_48_races_in_a_24_player_room(notifications, monkeypatch):
+    machine, sent, workers = notifications
+    colors = {place: "red" if place > 12 else "blue" for place in range(1, 25)}
+    rows = [(place, f"{colors[place]} Player{place}") for place in colors]
+    _, teams, placements = race_fields_from_gemini(local_race_teams(rows, colors, "Two Teams"))
+    races = [RaceRecord(n, "A" * 40, [], placements=placements, teams=teams, expected_players=24)
+             for n in range(1, 49)]
+    record = match(races, race_count=48)
+    monkeypatch.setattr(machine, "_build_match_record", lambda: record)
+    machine._notify_race_results(47)
+    workers.pop()()
+
+    embed, = sent[0]["embeds"]
+    history = [field for field in embed["fields"] if field["name"].startswith("Race history")]
+    assert len(history) > 1
+    assert all(len(field["value"]) <= 1024 for field in history)
+    assert len(embed["fields"]) <= 25
+    assert (len(embed["title"]) + len(embed["description"]) + len(embed["footer"]["text"])
+            + sum(len(field["name"]) + len(field["value"]) for field in embed["fields"])) <= 6000
+    race_lines = [line for field in history for line in field["value"].splitlines() if " | " in line]
+    assert [int(line.split(":")[0]) for line in race_lines] == list(range(1, 49))
+    assert race_lines[-1].endswith("| 13,14,15,16,17,18,19,20,21,22,23,24")
 
 
 def test_late_updates_keep_running_totals_and_list_game_scores_separately(notifications, monkeypatch):
@@ -137,6 +191,7 @@ def test_team_tags_alone_can_track_a_tie_and_ffa_has_no_race_webhook(notificatio
     embed, = result["embeds"]
     assert embed["title"] == "🤝 redx and blux tied for the lead"
     assert "**redx** — 82 pts\n**blux** — 82 pts" in embed["description"]
+    assert all(not field["name"].startswith("Race history") for field in embed["fields"])
 
 
 def test_live_and_final_webhooks_use_saved_team_and_player_labels(notifications, monkeypatch, tmp_path):
@@ -165,6 +220,8 @@ def test_live_and_final_webhooks_use_saved_team_and_player_labels(notifications,
     running, final = [payload["embeds"][0] for payload in sent]
     assert running["title"] == "🏆 Comets leads by 40 points"
     assert "**Comets** — 61 pts\n**Orbits** — 21 pts" in running["description"]
+    assert "**Difference · Comets** — +40 pts" in running["description"]
+    assert running["fields"][-2]["name"] == "Race history · Comets"
     assert running["fields"][0]["value"] == "Comets won the race by 40 points"
     assert running["fields"][1]["name"] == "Comets — 61 pts"
     assert "` 1.` Captain" in running["fields"][1]["value"]
@@ -231,6 +288,7 @@ def test_confirmed_short_race_updates_running_standings_immediately(notification
     assert "pending" not in embed["description"]
     assert embed["description"].endswith(f"Including DC points for {missing.name} · 1 point")
     assert any("Player12 (DC)" in field["value"] for field in embed["fields"])
+    assert " 2: -40 | 7,8,9,10,11,12" in embed["fields"][-2]["value"]
     assert len(record.races[1].placements) == 11
 
 
