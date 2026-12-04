@@ -5,7 +5,9 @@ import copy
 import time
 from bisect import bisect_right
 from datetime import datetime
+from http.client import HTTPException
 from pathlib import Path
+from zipfile import BadZipFile
 
 import cv2
 import numpy as np
@@ -42,6 +44,7 @@ from mktracker.review_playback import ReviewPlaybackRunner
 from mktracker.live_tracking import LiveTrackingRunner
 from mktracker.debug_config import load_debug_mode, save_debug_mode
 from mktracker.detection.match_settings import MatchSettings
+from mktracker.detection.name_model import needs_ocr_bundle, ocr_runtime_configured
 from mktracker.detection.hud_position import HudPositionReader
 from mktracker.detection.hud_coins import HudCoinReader
 from mktracker.detection.hud_laps import HudLapReader
@@ -66,6 +69,7 @@ from mktracker.gemini_client import (
     verify_api_key,
 )
 from mktracker.state_machine import GameState, GameStateMachine
+from mktracker.ocr_bundle import install_bundle, installed_bundle
 from mktracker.ui.match_history import MatchHistoryView, RecordingTableDialog
 from mktracker.ui.player_placements import PlayerPlacementsDialog
 from mktracker.ui.recording_library import RecordingLibraryDialog
@@ -267,8 +271,18 @@ class _VideoAnalysisThread(QThread):
             self.failed.emit(str(exc))
 
 
+class _OcrInstallThread(QThread):
+    def run(self) -> None:
+        try:
+            install_bundle(interrupted=self.isInterruptionRequested)
+        except InterruptedError:
+            return
+        except (OSError, ValueError, BadZipFile, RuntimeError, HTTPException):
+            logger.warning("Could not install local OCR checkpoints", exc_info=True)
+
+
 class MainWindow(QMainWindow):
-    def __init__(self, initial_video: str | None = None) -> None:
+    def __init__(self, initial_video: str | None = None, *, auto_install_ocr: bool = False) -> None:
         super().__init__()
         self.setWindowTitle("MKWorld Tracker")
         self.resize(1280, 800)
@@ -299,6 +313,8 @@ class MainWindow(QMainWindow):
         self._analysis_thread: _VideoAnalysisThread | None = None
         self._retired_analysis_threads: list[_VideoAnalysisThread] = []
         self._queued_analysis = None
+        self._ocr_install_thread: _OcrInstallThread | None = None
+        self._ocr_deferred_analysis: tuple[str, bool, bool] | None = None
         self._closing = False
         self._selected_video_race = 0
         self._review_follow_suspended_until = 0.0
@@ -337,8 +353,54 @@ class MainWindow(QMainWindow):
         self._live_timer = QTimer(self)
         self._live_timer.timeout.connect(self._update_live_frame)
         self._live_timer.start(_FRAME_INTERVAL_MS)
+        if auto_install_ocr:
+            self._start_ocr_setup()
         if initial_video:
             self.open_video(initial_video)
+
+    def _start_ocr_setup(self) -> None:
+        if self._closing or self._ocr_install_thread is not None:
+            return
+        if not needs_ocr_bundle():
+            self._show_ocr_status()
+            return
+        self._ocr_setup_btn.setEnabled(False)
+        self._ocr_status.setText("Downloading the dark and color OCR checkpoints from GitHub…")
+        self.statusBar().showMessage("Downloading local OCR checkpoints…", 5000)
+        self._ocr_install_thread = _OcrInstallThread(self)
+        self._ocr_install_thread.finished.connect(self._finish_ocr_setup)
+        self._ocr_install_thread.start()
+
+    def _show_ocr_status(self) -> None:
+        installed = installed_bundle()
+        if ocr_runtime_configured():
+            status = f"OCR checkpoints installed ({installed[0]})." if installed else "OCR checkpoints configured."
+        else:
+            status = "OCR checkpoints available. Set the PaddleOCR runtime paths in .env."
+        self._ocr_status.setText(status)
+        self._ocr_setup_btn.hide()
+
+    def _finish_ocr_setup(self) -> None:
+        thread = self._ocr_install_thread
+        self._ocr_install_thread = None
+        thread.deleteLater()
+        if self._closing:
+            self.close()
+            return
+        if needs_ocr_bundle():
+            message = "OCR download failed. Retry in Settings → Local OCR."
+            self._ocr_status.setText("OCR download failed. Check your connection and retry.")
+            self._ocr_setup_btn.setText("Retry OCR Download")
+            self._ocr_setup_btn.setEnabled(True)
+        else:
+            self._show_ocr_status()
+            self._live_runner.command(self._state_machine.refresh_ocr_models)
+            message = self._ocr_status.text()
+        self.statusBar().showMessage(message, 8000)
+        if deferred := self._ocr_deferred_analysis:
+            self._ocr_deferred_analysis = None
+            if deferred[0] == self._capture.file_path:
+                self._start_video_analysis(names_only=deferred[1], scan_only=deferred[2])
 
     def eventFilter(self, watched, event) -> bool:
         if (watched in getattr(self, "_review_interaction_widgets", ())
@@ -664,6 +726,7 @@ class MainWindow(QMainWindow):
 
     def _can_start_batch(self) -> bool:
         return (not self._closing and not self._retired_analysis_threads and
+                not (self._ocr_install_thread is not None and ocr_runtime_configured()) and
                 not (self._analysis_thread and self._analysis_thread.isRunning()))
 
     def _on_library_batch_started(self) -> None:
@@ -682,6 +745,7 @@ class MainWindow(QMainWindow):
 
     def _stop_video_analysis(self) -> None:
         self._queued_analysis = None
+        self._ocr_deferred_analysis = None
         if self._analysis_thread and self._analysis_thread.isRunning():
             thread = self._analysis_thread
             # Keep a reference until QThread has finished. Its signals are
@@ -800,6 +864,10 @@ class MainWindow(QMainWindow):
     def _start_video_analysis(self, *, names_only: bool = False, scan_only: bool = False) -> None:
         if (self._closing or not self._capture.file_path
                 or self._review_mode_combo.currentText() != "Custom Room"):
+            return
+        if self._ocr_install_thread is not None and ocr_runtime_configured():
+            self._ocr_deferred_analysis = (self._capture.file_path, names_only, scan_only)
+            self._analysis_status.setText("Waiting for the local OCR download. Playback is available.")
             return
         if self._recording_library.batch_running:
             self.statusBar().showMessage("Recording Library batch analysis is running.", 5000)
@@ -1262,6 +1330,16 @@ class MainWindow(QMainWindow):
         layout = QVBoxLayout(widget)
         layout.setContentsMargins(8, 8, 8, 8)
         layout.setSpacing(12)
+
+        ocr_group = QGroupBox("Local OCR")
+        ocr_layout = QVBoxLayout(ocr_group)
+        self._ocr_status = QLabel("Download the dark and color OCR checkpoints.")
+        self._ocr_status.setWordWrap(True)
+        ocr_layout.addWidget(self._ocr_status)
+        self._ocr_setup_btn = QPushButton("Download OCR Checkpoints")
+        self._ocr_setup_btn.clicked.connect(self._start_ocr_setup)
+        ocr_layout.addWidget(self._ocr_setup_btn, alignment=Qt.AlignmentFlag.AlignLeft)
+        layout.addWidget(ocr_group)
 
         # --- API key group ---------------------------------------------------
         key_group = QGroupBox("Gemini API Key")
@@ -2040,11 +2118,13 @@ class MainWindow(QMainWindow):
         self._review_runner.close()
         self._capture.close()
         self._live_reader.close(self._live_capture)
-        if self._retired_analysis_threads or not library_stopped:
+        if self._ocr_install_thread is not None:
+            self._ocr_install_thread.requestInterruption()
+        if self._retired_analysis_threads or not library_stopped or self._ocr_install_thread is not None:
             # Let queued Qt completion signals release active analysis safely
             # instead of blocking event processing in QThread.wait().
             self.setEnabled(False)
-            self.statusBar().showMessage("Closing… finishing the active analysis.")
+            self.statusBar().showMessage("Closing… finishing background work.")
             event.ignore()
             return
         super().closeEvent(event)

@@ -57,7 +57,7 @@ def main() -> None:
             "App icon not found at %s — using Qt default", _APP_ICON_PATH,
         )
 
-    window = MainWindow(initial_video=args.video)
+    window = MainWindow(initial_video=args.video, auto_install_ocr=True)
     window.show()
     sys.exit(app.exec())
 

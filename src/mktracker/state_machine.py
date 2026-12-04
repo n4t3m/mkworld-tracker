@@ -542,6 +542,21 @@ class GameStateMachine:
         self._track_detector._last_match_time = 0.0
         self._transition(GameState.WAITING_FOR_MATCH)
 
+    def refresh_ocr_models(self) -> None:
+        """Attach newly installed readers on the live tracking runner."""
+        if self._name_model is None and NameModelReader.available():
+            self._name_model = NameModelReader()
+            self._match_detector._name_reader = self._name_model
+            self._track_detector._name_reader = self._name_model
+            self._player_reader._name_reader = self._name_model
+            self._match_result_detector.dark_model = self._name_model
+            self._dark_race_result_model = NameModelReader()
+        if self._color_name_model is None and NameModelReader.color_available():
+            self._color_name_model = NameModelReader(color=True)
+            self._preview_roster._reader = self._color_name_model
+            self._match_result_detector.color_model = self._color_name_model
+            self._race_result_model = NameModelReader(color=True)
+
     def close(self) -> None:
         """Release persistent local OCR workers when Live View shuts down."""
         self._stop_final_card_capture()

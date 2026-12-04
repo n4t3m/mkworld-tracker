@@ -25,6 +25,7 @@ from mktracker.detection.color_name_postprocess import (
     correct_colored_board, trim_yellow_green_pattern,
 )
 from mktracker.detection.team_results import _binary, _deslant
+from mktracker.ocr_bundle import installed_bundle
 
 logger = logging.getLogger(__name__)
 _ROOT = Path.cwd()
@@ -32,6 +33,33 @@ _ROOT = Path.cwd()
 
 def _setting(key: str) -> str:
     return os.environ.get(key) or dotenv_values(_ROOT / ".env").get(key) or ""
+
+
+def _manual_checkpoint(color: bool) -> tuple[Path, Path] | None:
+    prefix = "NAME_OCR_COLOR" if color else "NAME_OCR"
+    config, checkpoint = (_setting(f"{prefix}_{suffix}") for suffix in ("CONFIG", "CHECKPOINT"))
+    if config and checkpoint and Path(config).is_file() and Path(checkpoint).is_file():
+        return Path(config), Path(checkpoint)
+    return None
+
+
+def needs_ocr_bundle() -> bool:
+    return not installed_bundle() and not (_manual_checkpoint(False) and _manual_checkpoint(True))
+
+
+def _checkpoint_paths(color: bool) -> tuple[Path, Path] | None:
+    if manual := _manual_checkpoint(color):
+        return manual
+    if installed := installed_bundle():
+        _, directory = installed
+        variant = "color" if color else "dark"
+        return directory / f"{variant}.yml", directory / f"{variant}.pdparams"
+    return None
+
+
+def ocr_runtime_configured() -> bool:
+    python, source = (_setting(key) for key in ("NAME_OCR_PYTHON", "NAME_OCR_PADDLEOCR"))
+    return bool(python and source and Path(python).is_file() and (Path(source) / "ppocr").is_dir())
 
 
 def _font_binary(image: np.ndarray) -> np.ndarray:
@@ -400,29 +428,28 @@ class NameModelReader:
 
     @staticmethod
     def available() -> bool:
-        paths = [_setting(key) for key in ("NAME_OCR_PYTHON", "NAME_OCR_CONFIG",
-                                            "NAME_OCR_CHECKPOINT", "NAME_OCR_PADDLEOCR")]
-        return all(path and Path(path).exists() for path in paths)
+        return ocr_runtime_configured() and _checkpoint_paths(False) is not None
 
     @staticmethod
     def color_available() -> bool:
-        return NameModelReader.available() and all(
-            _setting(key) and Path(_setting(key)).exists()
-            for key in ("NAME_OCR_COLOR_CONFIG", "NAME_OCR_COLOR_CHECKPOINT")
-        )
+        return NameModelReader.available() and _checkpoint_paths(True) is not None
 
     def _start(self) -> bool:
-        if self.disabled or not (self.color_available() if self.color else self.available()):
+        if self.disabled:
             return False
         if self.process is not None:
             return True
+        if not (self.color_available() if self.color else self.available()):
+            return False
+        paths = _checkpoint_paths(self.color)
+        if paths is None:
+            return False
+        config, checkpoint = paths
         try:
-            config_key = "NAME_OCR_COLOR_CONFIG" if self.color else "NAME_OCR_CONFIG"
-            checkpoint_key = "NAME_OCR_COLOR_CHECKPOINT" if self.color else "NAME_OCR_CHECKPOINT"
             self.process = subprocess.Popen(
                 [_setting("NAME_OCR_PYTHON"), "-X", "utf8", str(Path(__file__).with_name("name_ocr_worker.py")),
-                 "--config", _setting(config_key),
-                 "--checkpoint", _setting(checkpoint_key),
+                 "--config", str(config),
+                 "--checkpoint", str(checkpoint),
                  "--paddleocr", _setting("NAME_OCR_PADDLEOCR")],
                 stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                 stderr=subprocess.DEVNULL, text=True, encoding="utf-8", bufsize=1, cwd=_ROOT,

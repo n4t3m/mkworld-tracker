@@ -78,6 +78,10 @@ def main() -> None:
     paddle.set_flags({"FLAGS_paddle_num_threads": 4})
     paddle.set_device("cpu")
     config = yaml.safe_load(args.config.read_text(encoding="utf-8"))
+    if config["Global"].get("character_dict_path") == "./characters.txt":
+        dictionary = args.config.resolve().with_name("characters.txt")
+        if dictionary.is_file():
+            config["Global"]["character_dict_path"] = str(dictionary)
     postprocess = build_post_process(config["PostProcess"], config["Global"])
     config["Architecture"]["Head"]["out_channels"] = len(postprocess.character)
     model = build_model(config["Architecture"])
