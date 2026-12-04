@@ -4,6 +4,7 @@ from datetime import datetime
 import pytest
 
 import mktracker.state_machine as live
+from mktracker import discord_webhook
 from mktracker.match_record import (
     FinalStandings, MatchRecord, MatchSettingsRecord, RaceDisconnect, RaceRecord, race_fields_from_gemini,
 )
@@ -13,6 +14,17 @@ from mktracker.player_placements import (
 )
 from mktracker.team_tags import save_team_tags
 from mktracker.team_scoring import MK_POINTS_11P, MK_POINTS_12P, local_race_teams, match_team_scores
+
+
+def test_webhook_settings_and_transport_are_isolated(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    url = "https://local-test.invalid/api/webhooks/test"
+    (tmp_path / ".env").write_text(f"DISCORD_WEBHOOK_URL={url}\n", encoding="utf-8")
+
+    assert discord_webhook.load_webhook_url() == ""
+    assert discord_webhook.send_message(url, content="test") == (
+        False, "Network error: Discord transport is disabled during tests",
+    )
 
 
 def match(races, teams="Two Teams", race_count=12):

@@ -168,6 +168,9 @@ files. This app can still run without checkpoints using its fallback readers.
 
 ## Validation
 
+Discord tests and replays must use a local sink. Never send anything to Discord
+without the user's explicit permission for that send.
+
 For a standard 12-player room, a complete race awards 82 points across the
 field. A 24-player race awards 144 points. Twelve complete race boards
 therefore add up to 984 or 1,728 points respectively. The game can drop a

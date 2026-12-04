@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import unittest.mock
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 from PIL import ImageFont as _PILImageFont
@@ -10,6 +11,23 @@ from PIL import ImageFont as _PILImageFont
 # that load_default bundles internally (base64-encoded Aileron Regular).
 # After the patch is active, truetype calls would recurse; this avoids that.
 _STUB_FONT = _PILImageFont.load_default(size=20)
+
+
+@pytest.fixture(scope="session", autouse=True)
+def isolate_discord_webhooks(tmp_path_factory):
+    from mktracker import discord_webhook
+
+    transport = discord_webhook.urllib
+
+    def blocked_post(*_args, **_kwargs):
+        raise transport.error.URLError("Discord transport is disabled during tests")
+
+    # Keep isolation through interpreter shutdown, including late callbacks.
+    discord_webhook._ENV_PATH = tmp_path_factory.mktemp("discord") / ".env"
+    discord_webhook.urllib = SimpleNamespace(
+        error=transport.error,
+        request=SimpleNamespace(Request=transport.request.Request, urlopen=blocked_post),
+    )
 
 
 @pytest.fixture
