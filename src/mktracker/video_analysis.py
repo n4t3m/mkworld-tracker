@@ -1,16 +1,14 @@
 """Local, cancellable analysis of recorded custom-room sessions."""
 from __future__ import annotations
 
-import re
 from collections import Counter, deque
-from difflib import SequenceMatcher
+from dataclasses import replace
 from typing import Callable
 
 import cv2
 import numpy as np
 
 from mktracker.frame_geometry import game_frame, screen_reader
-import pytesseract
 
 from mktracker.detection.race_finish import RaceFinishDetector
 from mktracker.detection.race_results import RaceResultDetector
@@ -24,7 +22,6 @@ from mktracker.detection.session_names import reconcile_names
 from mktracker.detection.preview_roster import PreviewRoster
 from mktracker.detection.track_select import TrackSelectDetector
 from mktracker.detection.team_results import read_team_grid_for_model
-from mktracker.detection.tracks import course_text_candidates, match_track_name
 from mktracker.player_placements import video_placement_races
 from mktracker.team_scoring import team_format_from_colors
 from mktracker.hit_scan import HIT_SCAN_VERSION, scan_hit_events
@@ -40,47 +37,8 @@ def _at_analysis_size(frame: np.ndarray) -> np.ndarray:
 @screen_reader
 def read_course(frame: np.ndarray, reader: NameModelReader | None = None) -> str | None:
     """Read the course banner on the map; reject multiple voting choices."""
-    if reader is not None and not reader.disabled:
-        read = read_course_banner_model(frame, reader)
-        return read[0] if read is not None else None
-    h, w = frame.shape[:2]
-    # In free roam the *previous* course name is displayed at the very
-    # top-right. It must never become the next race's course preview.
-    roi = frame[int(h * .12):int(h * .90), int(w * .60):]
-    gray = cv2.cvtColor(roi, cv2.COLOR_BGR2GRAY)
-    binary = cv2.threshold(gray, 200, 255, cv2.THRESH_BINARY)[1]
-    data = pytesseract.image_to_data(binary, config="--psm 11", output_type=pytesseract.Output.DICT)
-    grouped: dict[tuple, list[tuple[str, float]]] = {}
-    for i, word in enumerate(data["text"]):
-        if word.strip():
-            key = (data["block_num"][i], data["par_num"][i], data["line_num"][i])
-            grouped.setdefault(key, []).append((word.strip(), float(data["conf"][i])))
-    lines = [" ".join(word for word, conf in words) for words in grouped.values()]
-    candidates = course_text_candidates(lines)
-    names = set()
-    for candidate in candidates:
-        match = match_track_name(candidate, cutoff=.86)
-        if match:
-            names.add(match[0])
-        else:
-            # Newer Tesseract can read the small SNES badge as "sues".
-            # Recover it only when the rest is an exact, numbered SNES title.
-            prefix, separator, rest = candidate.partition(" ")
-            if (separator and len(prefix) == 4
-                    and SequenceMatcher(None, prefix.casefold(), "snes").ratio() >= .75):
-                retro = match_track_name("SNES " + rest, cutoff=1)
-                if retro and retro[0].startswith("SNES "):
-                    names.add(retro[0])
-    if names:
-        return names.pop() if len(names) == 1 else None
-    # Preserve readable retro labels absent from the canonical course list.
-    labels = [line for line, words in zip(lines, grouped.values())
-              if re.match(r"^(?:SNES|N64|GBA|GCN|DS|Wii|3DS)\s", line, re.IGNORECASE)
-              and len(words) >= 3 and min(conf for _, conf in words[1:]) >= 75
-              and re.fullmatch(r"(?:[A-Za-z0-9][\w?'’.-]*\s+){1,6}[A-Za-z0-9][\w?'’.-]*", line)]
-    if len(labels) == 1:
-        return re.sub(r"^snes\b", "SNES", labels[0], flags=re.IGNORECASE)
-    return None
+    read = read_course_banner_model(frame, reader, allow_presets=True)
+    return read[0] if read is not None else None
 
 
 @screen_reader
@@ -491,7 +449,7 @@ def _sample_window(cap, start: float, end: float, *, cancelled=lambda: False,
 
 def scan_team_layout(timeline: VideoTimeline, *, cancelled=lambda: False) -> bool:
     """Read team colours from saved result windows without rereading names."""
-    if not timeline.needs_team_scan or cancelled():
+    if not timeline.needs_team_scan or cancelled() or not NameModelReader.color_available():
         return False
     cap = cv2.VideoCapture(timeline.source)
     if not cap.isOpened():
@@ -536,8 +494,6 @@ def scan_team_layout(timeline: VideoTimeline, *, cancelled=lambda: False) -> boo
         timeline.team_scan_version = TEAM_SCAN_VERSION
         timeline.save()
         return True
-    except pytesseract.TesseractNotFoundError:
-        return False
     finally:
         cap.release()
 
@@ -561,10 +517,12 @@ def refresh_names(timeline: VideoTimeline, *, progress=lambda timeline: None, ca
     detector = RaceResultDetector()
     name_model = NameModelReader() if NameModelReader.available() else None
     color_model = NameModelReader(color=True) if NameModelReader.color_available() else None
+    updated = False
     try:
-        for race in timeline.races:
+        for index, old_race in enumerate(timeline.races):
             if cancelled():
                 break
+            race = replace(old_race)
             if race.finish is None and race.results is None:
                 continue
             if race.finish is None:
@@ -596,7 +554,6 @@ def refresh_names(timeline: VideoTimeline, *, progress=lambda timeline: None, ca
             race.team_colors = {}
             race.result_format = None
             race.result_retry = ""
-            timeline.team_scan_version = 0
             samples = (_sample_window(cap, window_start, window_end,
                                       cancelled=cancelled, interval=.5)
                        if name_model is not None or color_model is not None else
@@ -644,14 +601,19 @@ def refresh_names(timeline: VideoTimeline, *, progress=lambda timeline: None, ca
                     _fill_colored_scroll_gaps(
                         votes, deque([(0, extra)], maxlen=1), detector, color_model)
             race.placements = votes.placements()
+            if not race.placements:
+                continue
             race.placement_evidence = votes.evidence()
             if highlighted_votes:
                 rank, count = highlighted_votes.most_common(1)[0]
                 if count >= 2 and count / highlighted_votes.total() >= .6:
                     race.highlighted_rank = rank
+            timeline.races[index] = race
+            timeline.team_scan_version = 0
+            updated = True
             timeline.save()
             progress(timeline)
-        if not cancelled():
+        if updated and not cancelled():
             reconcile_names(timeline.races)
             timeline.save()
             progress(timeline)

@@ -137,6 +137,8 @@ def read_final_standings(
 
 
 def final_card_layout(teams: str, player_count: int) -> str | None:
+    if not 1 <= player_count <= 24:
+        return None
     if teams == "No Teams":
         return "no_teams_small" if player_count <= 12 else "no_teams_large"
     if teams == "Two Teams":
@@ -144,6 +146,24 @@ def final_card_layout(teams: str, player_count: int) -> str | None:
     if teams in ("Three Teams", "Four Teams"):
         return teams.lower().replace(" ", "_")
     return None
+
+
+def read_team_total_cells(
+    frame: np.ndarray, layout: str, predict, *, panel_shift: float = 0,
+) -> list[int]:
+    """Read printed team totals independently of the player rows."""
+    top, bottom, limits = _TEAM_TOTAL_CROPS[layout]
+    vertical = round(frame.shape[0] * panel_shift)
+    horizontal = _small_team_x_shift(frame) if layout == "two_teams_small" else 0
+    crops = [frame[top + vertical:bottom + vertical, left + horizontal:right + horizontal]
+             for left, right in limits]
+    readings = [(text.strip(), confidence) for text, confidence in predict(crops)]
+    if len(readings) != len(limits) or any(
+        confidence < .90 or not (text.isascii() and text.isdecimal() and 1 <= len(text) <= 4)
+        for text, confidence in readings
+    ):
+        return []
+    return [int(text) for text, _ in readings]
 
 
 @screen_reader
@@ -188,7 +208,7 @@ def read_final_standings_rows(
         return []
     retry_indices = [index for index, ((name, confidence), (score, score_conf))
                      in enumerate(zip(name_predictions, score_predictions))
-                     if confidence < .55 and score.isdigit() and score_conf >= .6]
+                     if confidence < .55 and score.isdecimal() and score_conf >= .6]
     if retry_indices:
         retries = reader.predict_crops([retry_crops[index] for index in retry_indices])
         if len(retries) == len(retry_indices):
@@ -202,7 +222,7 @@ def read_final_standings_rows(
         truncated = [
             index for index, ((name, _), (score, score_conf)) in
             enumerate(zip(name_predictions, score_predictions))
-            if len(name.strip()) < 2 and score.strip().isdigit() and score_conf >= .6
+            if len(name.strip()) < 2 and score.strip().isdecimal() and score_conf >= .6
         ]
         if truncated:
             # Use the original contrast at this width so the name keeps its
@@ -218,7 +238,7 @@ def read_final_standings_rows(
         compact_indices = [
             index for index, ((_, confidence), (score, score_conf)) in
             enumerate(zip(name_predictions, score_predictions))
-            if confidence < .74 and score.strip().isdigit() and score_conf >= .6
+            if confidence < .74 and score.strip().isdecimal() and score_conf >= .6
         ]
         if compact_indices:
             compact = [name_crops[index][:, :round(name_crops[index].shape[1] * .55)]
@@ -232,7 +252,7 @@ def read_final_standings_rows(
                            in enumerate(zip(name_predictions, score_predictions))
                            if layout == "no_teams_large" and
                            len(name.strip()) == 2 and confidence < .8 and
-                           score.isdigit() and score_conf >= .6]
+                           score.isdecimal() and score_conf >= .6]
     if short_retry_indices:
         retries = reader.predict_crops(
             [short_name_crops[index] for index in short_retry_indices])
@@ -245,13 +265,13 @@ def read_final_standings_rows(
                     name_predictions[index] = name.strip(), confidence
     score_retry_indices = [index for index, ((name, name_conf), (score, _))
                            in enumerate(zip(name_predictions, score_predictions))
-                           if name.strip() and name_conf >= .55 and not score.strip().isdigit()]
+                           if name.strip() and name_conf >= .55 and not score.strip().isdecimal()]
     if score_retry_indices:
         retries = reader.predict_crops(
             [score_retry_crops[index] for index in score_retry_indices], width=64)
         if len(retries) == len(score_retry_indices):
             for index, (score, confidence) in zip(score_retry_indices, retries):
-                if (score.strip().isdigit() and confidence >= .8 and
+                if (score.strip().isdecimal() and confidence >= .8 and
                         confidence - score_predictions[index][1] >= .05):
                     score_predictions[index] = score, confidence
     # Scores are displayed in descending order within each column. A clipped
@@ -263,7 +283,7 @@ def read_final_standings_rows(
         for row in range(per_column - 1):
             index = start + row
             upper, lower = score_predictions[index][0].strip(), score_predictions[index + 1][0].strip()
-            if upper.isdigit() and lower.isdigit() and int(upper) < int(lower):
+            if upper.isdecimal() and lower.isdecimal() and int(upper) < int(lower):
                 order_retry_indices.append(index)
     if order_retry_indices:
         retries = reader.predict_crops(
@@ -273,10 +293,10 @@ def read_final_standings_rows(
                 score = score.strip()
                 previous = score_predictions[index - 1][0].strip() if index % per_column else ""
                 following = score_predictions[index + 1][0].strip()
-                if (score.isdigit() and confidence >= .8 and
+                if (score.isdecimal() and confidence >= .8 and
                         confidence > score_predictions[index][1] and
-                        (not previous.isdigit() or int(score) <= int(previous)) and
-                        (not following.isdigit() or int(score) >= int(following))):
+                        (not previous.isdecimal() or int(score) <= int(previous)) and
+                        (not following.isdecimal() or int(score) >= int(following))):
                     score_predictions[index] = score, confidence
     # An unresolved ordering contradiction makes the whole model card unsafe.
     # The caller can then use the established OCR/API fallback.
@@ -284,7 +304,7 @@ def read_final_standings_rows(
         start = column * per_column
         values = [score_predictions[start + row][0].strip()
                   for row in range(per_column)]
-        if any(upper.isdigit() and lower.isdigit() and int(upper) < int(lower)
+        if any(upper.isdecimal() and lower.isdecimal() and int(upper) < int(lower)
                for upper, lower in zip(values, values[1:])):
             return []
     results = []
@@ -296,23 +316,17 @@ def read_final_standings_rows(
         valid_name = bool(name and name_conf >= .55)
         score_only = (allow_missing_names and verify_team_totals
                       and layout in _TEAM_TOTAL_CROPS and score_conf >= .9)
-        if ((valid_name or score_only) and score.isdigit()
+        if ((valid_name or score_only) and score.isdecimal()
                 and score_conf >= .6 and 0 <= int(score) <= 999):
             results.append((index // per_column, index % per_column,
                             name if valid_name else "", int(score)))
     if verify_team_totals and layout in _TEAM_TOTAL_CROPS and len(results) == player_count:
-        top, bottom, horizontal = _TEAM_TOTAL_CROPS[layout]
-        header_shift = x_shift if layout == "two_teams_small" else 0
-        totals = reader.predict_crops(
-            [image[top:bottom, left + header_shift:right + header_shift]
-             for left, right in horizontal])
-        if len(totals) != len(horizontal):
+        totals = read_team_total_cells(image, layout, reader.predict_crops)
+        if not totals:
             return []
-        for column, (total, confidence) in enumerate(totals):
+        for column, total in enumerate(totals):
             column_span = (2 * column, 2 * column + 1) if layout == "two_teams_large" else (column,)
-            if (not total.strip().isdigit() or confidence < .9 or
-                    int(total) != sum(score for cell, _, _, score in results
-                                      if cell in column_span)):
+            if total != sum(score for cell, _, _, score in results if cell in column_span):
                 return []
     return results
 

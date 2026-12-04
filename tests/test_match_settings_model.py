@@ -12,9 +12,7 @@ _FRAME = Path(__file__).parent / "fixtures" / "match_settings" / "12p-first-fram
 _EXPECTED = MatchSettings("150cc", "Two Teams", "Normal", "No COM", 12, "10 seconds")
 
 
-def test_settings_model_path_parses_six_values_without_tesseract(monkeypatch):
-    import pytesseract
-
+def test_settings_model_path_parses_six_values():
     class Reader:
         disabled = False
 
@@ -25,8 +23,6 @@ def test_settings_model_path_parses_six_values_without_tesseract(monkeypatch):
             return [(value, .99) for value in
                     ("150cc", "Two Teams", "Normal.", "No COM", "12 Races", "10 seconds")]
 
-    monkeypatch.setattr(pytesseract, "image_to_string",
-                        lambda *args, **kwargs: pytest.fail("Settings OCR called Tesseract"))
     frame = cv2.imread(str(_FRAME))
     assert MatchSettingsDetector(Reader()).detect(frame) == _EXPECTED
 

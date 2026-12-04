@@ -8,7 +8,7 @@ import numpy as np
 
 from mktracker.frame_geometry import screen_reader
 
-from mktracker.detection.team_results import _binary, _read_sheet
+from mktracker.detection.local_text import predict_local_crops
 from mktracker.detection.name_consensus import name_key, similar_names
 
 if TYPE_CHECKING:
@@ -47,7 +47,6 @@ def read_preview_names(frame: np.ndarray, reader: NameModelReader | None = None,
     boxes = _preview_boxes(frame)
     if len(boxes) < 3:
         return ([], 0) if return_slots else []
-    cells = []
     model_crops = []
     for y, x, bw, bh in sorted(boxes):
         pad = max(2, int(bh * .12))
@@ -60,28 +59,16 @@ def read_preview_names(frame: np.ndarray, reader: NameModelReader | None = None,
         # A voice-chat overlay can leave most of the colored bar visible but
         # cover the name with a dark rectangle. The model otherwise reads the
         # overlay label as a player name.
-        if reader is not None and (color[:, :, 2] < 65).mean() > .10:
+        if (color[:, :, 2] < 65).mean() > .10:
             continue
         model_crops.append(crop)
-        if reader is not None:
-            continue
-        cell = _binary(crop)
-        scale = min(800 / cell.shape[1], 120 / cell.shape[0])
-        cell = cv2.resize(cell, None, fx=scale, fy=scale, interpolation=cv2.INTER_CUBIC)
-        top = (160 - cell.shape[0]) // 2
-        cells.append(cv2.copyMakeBorder(cell, top, 160 - cell.shape[0] - top,
-                                       10, 810 - cell.shape[1], cv2.BORDER_CONSTANT, value=255))
     if not model_crops:
         return ([], len(boxes)) if return_slots else []
-    if reader is not None:
-        reads = reader.predict_crops(model_crops)
-        names = [(name.strip().strip("<>"), confidence * 100)
-                 for name, confidence in reads
-                 if len(name_key(name)) >= 3 and confidence >= .6]
-    else:
-        names = [(name.strip(), confidence)
-                 for name, confidence in _read_sheet(np.vstack(cells), len(cells), deskew=False)
-                 if len(name_key(name)) >= 3 and confidence >= 40]
+    reads = (reader.predict_crops(model_crops) if reader is not None
+             else predict_local_crops(model_crops, color=True))
+    names = [(name.strip().strip("<>"), confidence * 100)
+             for name, confidence in reads
+             if len(name_key(name)) >= 3 and confidence >= .6]
     return (names, len(boxes)) if return_slots else names
 
 
@@ -110,9 +97,7 @@ class PreviewRoster:
 
     def complete(self) -> bool:
         """Stop model reads once two 12-slot pages establish the full roster."""
-        return (self._reader is not None and not self._reader.disabled
-                and self.visible_slot_count() == 12
-                and len(self.names()) >= 12)
+        return self.visible_slot_count() == 12 and len(self.names()) >= 12
 
     def visible_slot_count(self) -> int | None:
         """Return an occupied slot count supported by two preview frames."""

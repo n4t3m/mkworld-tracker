@@ -1,13 +1,10 @@
 """Read colored result rows independently, excluding avatars and scores."""
 from __future__ import annotations
 
-import re
-
 import cv2
 import numpy as np
 from mktracker.frame_geometry import screen_reader
-import pytesseract
-from mktracker.detection.font_symbols import correct_symbol_words
+from mktracker.detection.local_text import local_text_reader
 from mktracker.detection.result_grid import rank_origin
 
 
@@ -133,35 +130,6 @@ def _sheet(frame: np.ndarray, bands: list[tuple[int, int]], x1: float, x2: float
     return np.vstack(cells)
 
 
-def _read_sheet(sheet: np.ndarray, count: int, *, digits: bool = False, deskew: bool = True,
-                details: list | None = None) -> list[tuple[str, float]]:
-    if not digits and deskew:
-        sheet = sheet.copy()
-        for row in range(count):
-            a, b = row * 160, (row + 1) * 160
-            sheet[a:b] = _deslant(sheet[a:b])
-    config = "--psm 6" + (" -c tessedit_char_whitelist=0123456789" if digits else "")
-    data = pytesseract.image_to_data(sheet, config=config, output_type=pytesseract.Output.DICT)
-    words: list[list[dict]] = [[] for _ in range(count)]
-    for i, text in enumerate(data["text"]):
-        text = text.strip()
-        confidence = float(data["conf"][i])
-        if not text or confidence < 0:
-            continue
-        row = int((data["top"][i] + data["height"][i] / 2) // 160)
-        if 0 <= row < count:
-            words[row].append({"left": data["left"][i], "width": data["width"][i], "text": text, "conf": confidence})
-    readings = []
-    for i, row in enumerate(words):
-        if not digits:
-            row = correct_symbol_words(sheet[i*160:(i+1)*160], row, deskewed=deskew)
-        row.sort(key=lambda word: word["left"])
-        readings.append((" ".join(word["text"] for word in row), float(np.mean([word["conf"] for word in row])) if row else 0))
-        if details is not None:
-            details.append({"needs_review": any(word.get("font_uncertain", False) for word in row)})
-    return readings
-
-
 def _deslant(image: np.ndarray) -> np.ndarray:
     # The game's italic lettering turns B into P (and t into e) in OCR.
     # Undo its lean before recognition, preserving each row's own baseline.
@@ -172,67 +140,13 @@ def _deslant(image: np.ndarray) -> np.ndarray:
 
 @screen_reader
 def read_team_results(frame: np.ndarray) -> dict | None:
-    bands = _bands(frame)
-    if len(bands) < 3:
-        return None
-    h, w = frame.shape[:2]
-    shift = _layout_shift(frame, bands)
-    name_details = []
-    names = _read_sheet(_sheet(frame, bands, .689 + shift, .89 + shift, 800), len(bands), details=name_details)
-    for i, (name, confidence) in enumerate(names):
-        if confidence >= 65:
-            continue
-        a, b = bands[i]
-        pad = max(2, round((b - a) * .1))
-        cell = _binary(frame[a + pad:b - pad, int(w * (.689 + shift)):int(w * (.89 + shift))])
-        cell = cv2.resize(cell, None, fx=2, fy=2, interpolation=cv2.INTER_CUBIC)
-        cell = cv2.copyMakeBorder(cell, 20, 20, 20, 20, cv2.BORDER_CONSTANT, value=255)
-        cell = _deslant(cell)
-        data = pytesseract.image_to_data(cell, config="--psm 7", output_type=pytesseract.Output.DICT)
-        words = [{"text": t.strip(), "conf": float(data["conf"][i]), "left": data["left"][i], "width": data["width"][i]}
-                 for i, t in enumerate(data["text"]) if t.strip() and float(data["conf"][i]) >= 0]
-        if words:
-            words = correct_symbol_words(cell, words)
-            fallback_confidence = float(np.mean([word["conf"] for word in words]))
-            if fallback_confidence > confidence + 5:
-                names[i] = (" ".join(word["text"] for word in words), fallback_confidence)
-                name_details[i] = {"needs_review": any(word.get("font_uncertain", False) for word in words)}
-    ranks = _read_sheet(_sheet(frame, bands, .606 + shift, .637 + shift, 100), len(bands), digits=True)
-    parsed = [int(text) if text.isdigit() and 1 <= int(text) <= 24 else None for text, conf in ranks]
-    # Only infer unreadable ranks when independent digit reads agree on the
-    # same row grid. A conflicting reading is discarded, never propagated.
-    step = float(np.median([b - a for a, b in bands])) + h * .003
-    indices = [round((a - bands[0][0]) / step) for a, b in bands]
-    origin = rank_origin(list(zip(indices, parsed)))
-    if origin is None:
-        return None
-    first, support = origin
-    results = []
-    confidences = {}
-    glyph_reviews = {}
-    row_centers = {}
-    team_colors = {}
-    for i, (name, confidence) in enumerate(names):
-        rank = first + indices[i] if support >= 2 else parsed[i]
-        if rank is not None and 1 <= rank <= 24:
-            row_centers[rank] = (bands[i][0] + bands[i][1]) // 2
-            if color := _band_team_color(frame, bands[i], shift):
-                team_colors[rank] = color
-        if rank is None or not 1 <= rank <= 24 or len(name) < 2 or confidence < 25:
-            continue
-        # Preserve Unicode and legitimate punctuation; strip only border debris.
-        name = re.sub(r"\s+", " ", name).strip()
-        results.append((rank, name))
-        confidences[rank] = confidence
-        glyph_reviews[rank] = name_details[i]
-    if len(results) < 3 or len({r for r, _ in results}) != len(results):
-        return None
-    # +points are yellow in the colored table; cumulative standings have no
-    # yellow glyphs in this column. Inspect only inside detected result rows.
-    plus_rows = _plus_rows(frame, bands, shift)
-    return {"type": "race" if plus_rows >= 2 else "overall", "results": results,
-            "confidences": confidences, "glyph_reviews": glyph_reviews,
-            "row_centers": row_centers, "team_colors": team_colors, "result_format": "team"}
+    with local_text_reader(color=True) as reader:
+        if reader is None:
+            return None
+        result = read_team_grid_for_model(frame, rank_reader=reader)
+        if result is None or result["type"] != "race":
+            return result
+        return reader.read(frame, result)
 
 
 def read_team_grid_for_model(frame: np.ndarray, bands: list[tuple[int, int]] | None = None,
@@ -247,38 +161,37 @@ def read_team_grid_for_model(frame: np.ndarray, bands: list[tuple[int, int]] | N
     if plus_rows < 2:
         return {"type": "overall"} if len(bands) >= 5 else None
 
-    model_names = None
     if rank_reader is None:
-        ranks = _read_sheet(_sheet(frame, bands, .606 + shift, .637 + shift, 100), len(bands), digits=True)
-        parsed = [int(text) if text.isdigit() and 1 <= int(text) <= 24 else None
-                  for text, _ in ranks]
-        strong = [None] * len(parsed)
+        with local_text_reader(color=True) as reader:
+            if reader is None:
+                return None
+            return read_team_grid_for_model(frame, bands, rank_reader=reader, rank_only=rank_only)
+
+    from mktracker.detection.color_name_postprocess import trim_yellow_green_pattern
+    rank_crops = [frame[a:b, int(w * (.606 + shift)):int(w * (.637 + shift))]
+                  for a, b in bands]
+    name_crops = []
+    if not rank_only:
+        for a, b in bands:
+            center = (a + b) // 2
+            y1 = max(0, round(center - h * 24 / 1080))
+            y2 = min(h, round(center + h * 36 / 1080))
+            crop = frame[y1:y2, round(w * (.68 + shift)):round(w * (.89 + shift))]
+            name_crops.append(trim_yellow_green_pattern(crop))
+    if getattr(rank_reader, "supports_narrow_ranks", False):
+        ranks = rank_reader.predict_crops(rank_crops, width=64)
+        names = rank_reader.predict_crops(name_crops) if name_crops else []
+        predictions = ranks + names
     else:
-        from mktracker.detection.color_name_postprocess import trim_yellow_green_pattern
-        rank_crops = [frame[a:b, int(w * (.606 + shift)):int(w * (.637 + shift))]
-                      for a, b in bands]
-        name_crops = []
-        if not rank_only:
-            for a, b in bands:
-                center = (a + b) // 2
-                y1 = max(0, round(center - h * 24 / 1080))
-                y2 = min(h, round(center + h * 36 / 1080))
-                crop = frame[y1:y2, round(w * (.68 + shift)):round(w * (.89 + shift))]
-                name_crops.append(trim_yellow_green_pattern(crop))
-        if getattr(rank_reader, "supports_narrow_ranks", False):
-            ranks = rank_reader.predict_crops(rank_crops, width=64)
-            names = rank_reader.predict_crops(name_crops) if name_crops else []
-            predictions = ranks + names
-        else:
-            predictions = rank_reader.predict_crops(rank_crops + name_crops)
-        if len(predictions) != len(bands) + len(name_crops):
-            return None
-        ranks = predictions[:len(bands)]
-        model_names = predictions[len(bands):] if name_crops else None
-        parsed = [int(text) if text.isdigit() and 1 <= int(text) <= 24 and conf >= .5 else None
-                  for text, conf in ranks]
-        strong = [int(text) if text.isdigit() and 1 <= int(text) <= 24 and conf >= .85 else None
-                  for text, conf in ranks]
+        predictions = rank_reader.predict_crops(rank_crops + name_crops)
+    if len(predictions) != len(bands) + len(name_crops):
+        return None
+    ranks = predictions[:len(bands)]
+    model_names = predictions[len(bands):] if name_crops else None
+    parsed = [int(text) if text.isdecimal() and 1 <= int(text) <= 24 and conf >= .5 else None
+              for text, conf in ranks]
+    strong = [int(text) if text.isdecimal() and 1 <= int(text) <= 24 and conf >= .85 else None
+              for text, conf in ranks]
     step = float(np.median([b - a for a, b in bands])) + h * .003
     indices = [round((a - bands[0][0]) / step) for a, _ in bands]
     origin = rank_origin(list(zip(indices, parsed)))

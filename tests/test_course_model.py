@@ -43,8 +43,7 @@ def test_course_banner_model_normalizes_retro_badge():
     assert read_course_banner_model(frame, Reader())[0] == "SNES Choco Island 1"
 
 
-def test_live_track_reader_uses_model_without_tesseract(monkeypatch):
-    import pytesseract
+def test_live_track_reader_uses_model():
     from mktracker.detection.track_select import TrackSelectDetector
 
     class Reader:
@@ -54,8 +53,6 @@ def test_live_track_reader_uses_model_without_tesseract(monkeypatch):
             assert len(crops) == 1
             return [("Peach Stadium", .96)]
 
-    monkeypatch.setattr(pytesseract, "image_to_string",
-                        lambda *args, **kwargs: pytest.fail("Track OCR called Tesseract"))
     frame = cv2.imread(str(_FIXTURES / "track_select" / "peach_stadium.png"))
     assert TrackSelectDetector(Reader()).detect(frame) == {"track_name": "Peach Stadium"}
 

@@ -22,7 +22,6 @@ import cv2
 
 sys.path.insert(0, str(Path(__file__).parent / "src"))
 
-from mktracker.detection import *  # noqa: F401,F403 — triggers Tesseract setup
 from mktracker.detection.race_rank import RaceRankDetector
 
 EXAMPLES_DIR = Path(__file__).parent / "race_rank_examples"

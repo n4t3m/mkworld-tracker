@@ -108,7 +108,7 @@ paths; current source and this handoff take precedence over those descriptions.
   reads colored rows and preview rosters. `course_model.py`, `hud_rank_model.py`,
   `match_results_model.py`, and `saved_race_model.py` apply those readers to their
   respective screens. `state_machine.py` and `video_analysis.py` select local
-  model reads where supported, then retain Tesseract and Gemini fallbacks.
+  model reads. Some Live View reads retain a Gemini fallback when configured.
   Inspect each caller's completeness and roster checks before broadening model use.
 - `src/mktracker/detection/race_rank.py` and `gemini_rank.py`: legacy live/API
   rank paths; `hud_rank_model.py` adds local model reading to Live View.
@@ -116,8 +116,8 @@ paths; current source and this handoff take precedence over those descriptions.
 
 ## New machine setup
 
-Run from the repository root with Python >=3.10, uv and the Tesseract binary
-installed (see README.md for platform details):
+Run from the repository root with Python >=3.10 and uv installed (see README.md
+for platform details):
 
 ```sh
 uv sync --locked
@@ -140,7 +140,8 @@ separate Python with PaddlePaddle, `NAME_OCR_PADDLEOCR` to a compatible
 PaddleOCR source checkout, and the dark/color `NAME_OCR_*_CONFIG` and
 `NAME_OCR_*_CHECKPOINT` variables in the ignored `.env`. The runtime configs
 contain an absolute `character_dict_path`; regenerate them after moving the
-files. This app can still run without checkpoints using its fallback readers.
+files. Set up both checkpoints for automatic text reading. Video playback and
+the shape-based Video Review HUD readers work without checkpoints.
 
 ## What Git does and does not carry
 

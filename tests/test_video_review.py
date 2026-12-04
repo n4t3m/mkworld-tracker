@@ -639,51 +639,42 @@ def test_course_banner_excludes_previous_course_in_free_roam():
     assert not has_result_table(frame("previous-course.jpg"))
 
 
-def test_model_result_grid_reads_both_24p_pages_without_legacy_name_ocr(monkeypatch):
+def test_model_result_grid_reads_both_24p_pages():
     from pathlib import Path
-    import pytesseract
+    from mktracker.detection.name_model import NameModelReader
     from mktracker.detection.race_results import RaceResultDetector
 
     fixture_dir = Path(__file__).parent / "fixtures" / "video_analysis"
-    reads = []
-    original = pytesseract.image_to_data
-    def counted(*args, **kwargs):
-        reads.append(1)
-        return original(*args, **kwargs)
-    monkeypatch.setattr(pytesseract, "image_to_data", counted)
+    if not NameModelReader.available():
+        pytest.skip("No local dark checkpoint configured")
     detector = RaceResultDetector()
     for file, expected in (("race-results-dark-24p.jpg", range(1, 14)),
                            ("race-results-dark-24p-partial.jpg", range(14, 25))):
         frame = cv2.resize(cv2.imread(str(fixture_dir / file)), (1920, 1080))
-        result = detector.detect(frame, teams=True, model_only=True)
+        result = detector.detect(frame, teams=True, model_only=True, rank_only=True)
         assert result["type"] == "race"
         assert list(result["row_centers"]) == list(expected)
         assert result["results"] == []
-    assert len(reads) <= 4  # One rank sheet and at most one pinned-row digit per page.
     pinned = cv2.imread(str(fixture_dir / "race-results-dark-12p-pinned.jpg"))
-    pinned_result = detector.detect(pinned, teams=True, model_only=True)
+    pinned_result = detector.detect(pinned, teams=True, model_only=True, rank_only=True)
     assert pinned_result["type"] == "race"
     assert 4 in pinned_result["row_centers"]
     for file in ("result-animation.jpg", "ghost-valley-false-results.jpg"):
         frame = cv2.resize(cv2.imread(str(fixture_dir / file)), (1920, 1080))
-        assert detector.detect(frame, teams=True, model_only=True) is None
+        assert detector.detect(frame, teams=True, model_only=True, rank_only=True) is None
 
 
-def test_model_result_grid_reads_colored_12p_without_legacy_name_ocr(monkeypatch):
+def test_model_result_grid_reads_colored_12p():
     from pathlib import Path
-    import pytesseract
+    from mktracker.detection.name_model import NameModelReader
     from mktracker.detection.race_results import RaceResultDetector
     from mktracker.video_analysis import _colored_room_size
 
     fixture_dir = Path(__file__).parent / "fixtures"
-    reads = []
-    original = pytesseract.image_to_data
-    def counted(*args, **kwargs):
-        reads.append(1)
-        return original(*args, **kwargs)
-    monkeypatch.setattr(pytesseract, "image_to_data", counted)
+    if not NameModelReader.color_available():
+        pytest.skip("No local color checkpoint configured")
     frame = cv2.imread(str(fixture_dir / "team_results" / "race-1.jpg"))
-    result = RaceResultDetector().detect(frame, teams=True, model_only=True)
+    result = RaceResultDetector().detect(frame, teams=True, model_only=True, rank_only=True)
     assert result["type"] == "race"
     assert list(result["row_centers"]) == list(range(1, 13))
     assert result["results"] == []
@@ -692,7 +683,6 @@ def test_model_result_grid_reads_colored_12p_without_legacy_name_ocr(monkeypatch
     assert all(abs(round(actual * frame.shape[1]) - round(expected * frame.shape[1])) <= 1
                for actual, expected in zip(result["name_crop_x"], (.68, .89)))
     assert _colored_room_size(result) == 12
-    assert len(reads) == 1
 
 
 def test_dark_scroll_gap_recovers_tail_seen_between_half_second_samples():
@@ -726,19 +716,14 @@ def test_dark_scroll_gap_recovers_tail_seen_between_half_second_samples():
         reader.close()
 
 
-def test_model_rank_reader_avoids_tesseract_on_result_grids(monkeypatch):
+def test_model_rank_reader_corroborates_result_grids():
     from pathlib import Path
-    import pytesseract
     from mktracker.detection.race_results import RaceResultDetector
 
     class RankReader:
         def predict_crops(self, crops):
             return [(str(index), .99) for index in range(1, len(crops) + 1)]
 
-    def unexpected_tesseract(*args, **kwargs):
-        raise AssertionError("Result rank OCR called Tesseract")
-
-    monkeypatch.setattr(pytesseract, "image_to_data", unexpected_tesseract)
     fixture_dir = Path(__file__).parent / "fixtures" / "video_analysis"
     for filename, model in (("race-results-dark-24p.jpg", "dark_model"),
                             ("race-results-colored-12p-vy-tags.jpg", "color_model")):
@@ -760,7 +745,8 @@ def test_three_team_dark_24p_result_uses_right_score_column():
     frame = cv2.imread(str(fixture))
     result = RaceResultDetector().detect(frame, teams=True, model_only=True)
     assert result is not None and result["type"] == "race"
-    assert list(result["row_centers"]) == list(range(1, 14))
+    assert list(result["row_centers"]) == [*range(1, 13), 20]
+    assert result["highlighted_rank"] == 20
     assert has_result_table(frame)
     assert has_race_point_differentials(frame)
 
@@ -1223,6 +1209,23 @@ def test_refresh_names_reads_result_only_clip(video, tmp_path, monkeypatch):
     assert samples == [(1.0, 4)]
     assert timeline.races[0].finish is None
     assert timeline.races[0].placements == [[1, "Player1"], [2, "Player2"]]
+
+
+def test_refresh_names_preserves_saved_evidence_if_model_cannot_read_board(video, tmp_path, monkeypatch):
+    import mktracker.video_analysis as analysis
+
+    monkeypatch.chdir(tmp_path)
+    timeline = VideoTimeline.create(str(video), 4)
+    saved = VideoRace(0, "Result clip", results=1.5, placements=[[1, "Player1"]],
+                      placement_evidence={"1": {"status": "confirmed", "frames": 2}},
+                      team_colors={"1": "red"}, result_format="team")
+    timeline.races = [saved]
+    monkeypatch.setattr(analysis, "_read_result_frame", lambda *args: None)
+    monkeypatch.setattr(analysis.TrackSelectDetector, "has_player_panel", lambda _frame: False)
+
+    analysis.refresh_names(timeline)
+
+    assert timeline.races == [saved]
 
 
 def test_review_displays_frame_agreement_and_uncertainty(video, tmp_path, monkeypatch):

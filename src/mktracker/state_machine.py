@@ -16,7 +16,6 @@ from threading import Event
 
 import cv2
 import numpy as np
-import pytesseract
 
 from mktracker.frame_geometry import screen_reader
 
@@ -2056,11 +2055,7 @@ class GameStateMachine:
             bands = _bands(frame)
             if len(bands) < 10 or _plus_rows(frame, bands, _layout_shift(frame, bands)) < 3:
                 continue
-            try:
-                result = read_team_results(frame)
-            except (pytesseract.TesseractError, pytesseract.TesseractNotFoundError):
-                logger.debug("Local missing-row OCR failed", exc_info=True)
-                break
+            result = read_team_results(frame)
             read_count += 1
             if result and result["type"] == "race":
                 rows = {rank: name_key(name) for rank, name in result["results"]}

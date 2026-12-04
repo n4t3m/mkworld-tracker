@@ -5,9 +5,9 @@ from collections import defaultdict
 import hashlib
 
 import cv2
-import pytesseract
 
 from mktracker.detection.name_consensus import similar_names
+from mktracker.detection.name_model import NameModelReader
 from mktracker.detection.team_results import _band_team_color, _bands, _layout_shift, _plus_rows
 from mktracker.video_analysis import _at_analysis_size, _sample_window
 from mktracker.video_final_standings import _identity_key, _read_cell, _score
@@ -100,6 +100,8 @@ def scan_roster_scores(timeline: VideoTimeline, *, cancelled=lambda: False, forc
     key = _scan_key(timeline, targets)
     if not (targets or timeline.roster_scores) or (not force and timeline.roster_score_scan_key == key):
         return False
+    if targets and not NameModelReader.color_available():
+        return False
     cap = cv2.VideoCapture(timeline.source) if targets else None
     readings = {}
     try:
@@ -128,8 +130,6 @@ def scan_roster_scores(timeline: VideoTimeline, *, cancelled=lambda: False, forc
                                            "color": ranks[rank].color}
             if accepted:
                 readings[str(number)] = accepted
-    except pytesseract.TesseractNotFoundError:
-        return False
     finally:
         if cap is not None:
             cap.release()

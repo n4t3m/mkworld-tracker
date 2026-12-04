@@ -4,6 +4,7 @@ from __future__ import annotations
 import base64
 from collections import Counter
 from difflib import SequenceMatcher
+from functools import cached_property
 import json
 import logging
 import os
@@ -15,15 +16,15 @@ import cv2
 import numpy as np
 
 from mktracker.frame_geometry import screen_reader
-import pytesseract
 from dotenv import dotenv_values
 
 from mktracker.detection.font_decoder import FontDecoder
+from mktracker.detection.local_text import predict_local_crops
 from mktracker.detection.font_symbols import configured_font_path
 from mktracker.detection.color_name_postprocess import (
     correct_colored_board, trim_yellow_green_pattern,
 )
-from mktracker.detection.team_results import _binary
+from mktracker.detection.team_results import _binary, _deslant
 
 logger = logging.getLogger(__name__)
 _ROOT = Path.cwd()
@@ -156,46 +157,127 @@ def _correct_dotted_initial_zero(image: np.ndarray, prediction: str,
     return prediction
 
 
-def _recover_short_tagged_tail(image: np.ndarray, prediction: str) -> str:
+def _letter_components(binary: np.ndarray) -> list[tuple[int, int]]:
+    """Return the horizontal extents of full-height glyphs."""
+    _, _, stats, _ = cv2.connectedComponentsWithStats((binary < 127).astype(np.uint8), 8)
+    return sorted((int(x), int(x + width)) for x, _, width, height, area in stats[1:]
+                  if 10 <= x <= binary.shape[1] * .8 and height >= 12 and area >= 25)
+
+
+def _retry_dark_glyphs(image: np.ndarray, name: str, predict) -> str:
+    """Check ambiguous narrow glyphs on independently cropped model inputs."""
+    if re.fullmatch(r"[A-Z][0-9]1", name):
+        candidate = name[:-1] + "I"
+        canvas, widths = image, (.325, .4125)
+    elif re.fullmatch(r"[A-Z]![A-Z]{2,4}", name):
+        candidate = name.replace("!", "I")
+        canvas, widths = _binary(image), (.675, .7375)
+    else:
+        return name
+    crops = [canvas[3:-4, :round(image.shape[1] * fraction)] for fraction in widths]
+    reads = predict(crops)
+    if len(reads) == len(crops) and all(text == candidate and confidence >= .77
+                                       for text, confidence in reads):
+        return candidate
+    return name
+
+
+def _correct_tall_x(image: np.ndarray, name: str) -> str:
+    """Distinguish printed X from x when both adjacent heights are visible."""
+    match = re.search(r"[a-z]x[A-Z]", name)
+    if match is None:
+        return name
+    binary = _binary(image)
+    _, _, stats, _ = cv2.connectedComponentsWithStats((binary < 127).astype(np.uint8), 8)
+    letters = sorted((int(x), int(y), int(height)) for x, y, _, height, area in stats[1:]
+                     if 10 <= x <= image.shape[1] * .8 and height >= 12 and area >= 25)
+    if len(letters) != len(name):
+        return name
+    index = match.start() + 1
+    (_, lower_top, lower), (_, top, height), (_, upper_top, upper) = letters[index - 1:index + 2]
+    if (height >= 1.22 * lower and lower_top - top >= 4
+            and abs(top - upper_top) <= 2 and abs(height - upper) <= 2):
+        return name[:index] + "X" + name[index + 1:]
+    return name
+
+
+def _read_separated_glyphs(image: np.ndarray, predict, decoder: FontDecoder | None) -> tuple[str, float]:
+    """Verify two unusually far apart glyphs in an otherwise unread name cell."""
+    if decoder is None:
+        return "", 0.
+    binary = _deslant(_binary(image))
+    _, labels, stats, _ = cv2.connectedComponentsWithStats((binary < 127).astype(np.uint8), 8)
+    letters = sorted((int(x), index, int(y), int(width), int(height))
+                     for index, (x, y, width, height, area) in enumerate(stats[1:], 1)
+                     if 10 <= x <= image.shape[1] * .65 and 14 <= height <= 35 and area >= 65)
+    if len(letters) != 2:
+        return "", 0.
+    (left, left_label, top, width, height), (right, right_label, y, w, h) = letters
+    if right - left - width < max(width, w):
+        return "", 0.
+    first = decoder.classify(labels[top:top+height, left:left+width] == left_label)
+    second_mask = labels[y:y+h, right:right+w] == right_label
+    second = decoder.classify(second_mask)
+    if not first.verified or not first.char.isalnum() or not second.char.isalnum() or second.score < .90:
+        return "", 0.
+    glyph = cv2.copyMakeBorder(np.uint8(~second_mask) * 255, 3, 3, 3, 3,
+                               cv2.BORDER_CONSTANT, value=255)
+    reads = predict([glyph])
+    if not reads or reads[0][1] < .80 or reads[0][0].casefold() != second.char.casefold():
+        return "", 0.
+    return f"{first.char} {second.char}", min(first.score, second.score, reads[0][1])
+
+
+def _recover_short_tagged_tail(image: np.ndarray, prediction: str, predict=None) -> str:
     """Use strong row OCR to complete a model output ending inside a name.
 
     The board must already establish its two-letter tag before this is called.
-    Keep the model's tag spelling; Tesseract is only allowed to supply a longer
-    final word that agrees with the model's visible suffix.
+    Keep the model's tag spelling and require the retry to agree with the
+    visible suffix.
     """
     if len(prediction) < 2 or not prediction[:2].isalpha():
         return prediction
     tail = prediction[2:].lstrip(" ²Σ'’′")
     if len(tail) > 2:
         return prediction
-    binary = cv2.resize(_binary(image), None, fx=3, fy=3,
-                        interpolation=cv2.INTER_CUBIC)
-    try:
-        data = pytesseract.image_to_data(
-            binary, config="--psm 7", output_type=pytesseract.Output.DICT)
-    except pytesseract.TesseractNotFoundError:
+    binary = _binary(image)
+    components = _letter_components(binary)
+    if len(components) < 5:
         return prediction
-    words = sorted(((str(word).strip(), float(data["conf"][i]), int(data["left"][i]))
-                    for i, word in enumerate(data["text"])
-                    if any(char.isalpha() for char in str(word))),
-                   key=lambda item: item[2])
-    if len(words) < 2 or not words[0][0][:2].casefold() == prediction[:2].casefold():
+    # The suffix starts after the two tag letters and an optional raised
+    # mark. Read it alone, excluding the pattern after the last letter.
+    gaps = [(next_left - right, next_left) for (_, right), (next_left, _) in
+            zip(components[1:3], components[2:4])]
+    gap, left = max(gaps)
+    if gap < 5:
         return prediction
-    candidate, confidence, _ = words[-1]
-    threshold = 75 if tail else 80
-    if confidence < threshold or len(candidate) < 4 or not candidate.isalpha():
+    left = max(0, left - 7)
+    right = max(end for _, end in components) + 12
+    crops = [image[:, left:right], image[4:-6, left:right], image[4:-6, left:right + 13],
+             binary[:, left:right], binary[4:-6, left:right]]
+    reads = predict(crops) if predict is not None else predict_local_crops(crops, color=True)
+    if len(reads) != len(crops):
         return prediction
+    # Binarization improves text recovery but may shift letter case. When a
+    # higher-confidence mask confirms the same letters, prefer the color crop.
+    masked = {}
+    for text, confidence in reads[3:]:
+        key = text.strip().casefold()
+        masked[key] = max(confidence, masked.get(key, 0.))
+    raw = [(text, max(confidence, masked.get(text.strip().casefold(), 0.)))
+           for text, confidence in reads[:3] if confidence >= .65]
+    reads = raw + reads[3:]
     expected = tail.casefold()
-    observed = candidate.casefold()
-    characters = iter(observed)
-    if expected and (len(observed) <= len(expected) or
-                     not all(any(actual == character for actual in characters)
-                             for character in expected)):
-        return prediction
-    return prediction[:2] + " " + candidate
+    for text, confidence in sorted(reads, key=lambda read: -read[1]):
+        candidate = text.strip()
+        if confidence >= (.75 if tail else .8) and len(candidate) >= 4 and candidate.isalpha():
+            characters = iter(candidate.casefold())
+            if all(character in characters for character in expected):
+                return prediction[:2] + " " + candidate
+    return prediction
 
 
-def _restore_visible_word_gap(image: np.ndarray, prediction: str) -> str:
+def _restore_visible_word_gap(image: np.ndarray, prediction: str, predict=None) -> str:
     """Insert a space when both pixels and row OCR show a word boundary.
 
     This keeps the model's letter choices. The row OCR only proposes where to
@@ -204,25 +286,30 @@ def _restore_visible_word_gap(image: np.ndarray, prediction: str) -> str:
     if not prediction.isascii() or not prediction.isalpha() or len(prediction) < 5:
         return prediction
     binary = _binary(image)
-    _, _, stats, _ = cv2.connectedComponentsWithStats((binary < 127).astype(np.uint8), 8)
-    components = sorted((int(x), int(width)) for x, _, width, height, area in stats[1:]
-                        if 10 <= x <= image.shape[1] * .8 and height >= 12 and area >= 25)
-    if len(components) < 4 or max((components[i+1][0] - components[i][0] - components[i][1]
-                                   for i in range(len(components)-1)), default=0) < 7:
+    components = _letter_components(binary)
+    if len(components) < 4:
         return prediction
-    enlarged = cv2.resize(binary, None, fx=3, fy=3, interpolation=cv2.INTER_CUBIC)
-    try:
-        data = pytesseract.image_to_data(
-            enlarged, config="--psm 7", output_type=pytesseract.Output.DICT)
-    except pytesseract.TesseractNotFoundError:
+    gaps = [(x2 - right, right, x2)
+            for (_, right), (x2, _) in zip(components, components[1:])]
+    gap, left, right = max(gaps)
+    if gap < 7:
         return prediction
-    words = sorted(((str(word).strip(), float(data["conf"][i]), int(data["left"][i]))
-                    for i, word in enumerate(data["text"])
-                    if str(word).strip().isalpha()), key=lambda item: item[2])
-    if len(words) != 2 or min(word[1] for word in words) < 70:
+    split = (left + right) // 2
+    end = max(right for _, right in components) + 12
+    crops = [image[3:-4, :end], binary[3:-4, :end],
+             image[3:-4, :split], image[3:-4, split:end]]
+    reads = predict(crops) if predict is not None else predict_local_crops(crops)
+    for text, confidence in reads[:2]:
+        words = text.strip().split()
+        if (confidence >= .7 and len(words) == 2
+                and "".join(words).casefold() == prediction.casefold()):
+            return prediction[:len(words[0])] + " " + prediction[len(words[0]):]
+    reads = reads[2:]
+    if len(reads) != 2 or min(confidence for _, confidence in reads) < .7:
         return prediction
-    first, second = words[0][0], words[1][0]
-    if (prediction[:len(first)].casefold() != first.casefold() or
+    first, second = (text.strip() for text, _ in reads)
+    if (not first.isalpha() or not second.isalpha() or
+            prediction[:len(first)].casefold() != first.casefold() or
             len(prediction) - len(first) != len(second) or
             SequenceMatcher(None, prediction[len(first):].casefold(),
                             second.casefold()).ratio() < .6):
@@ -298,13 +385,18 @@ class NameModelReader:
         self.process: subprocess.Popen | None = None
         self.disabled = False
         self.color = color
-        self.decoder: FontDecoder | None = None
-        font = configured_font_path()
+        self._font_path = configured_font_path()
+
+    @cached_property
+    def decoder(self) -> FontDecoder | None:
+        """Load optional glyph templates only when checking a name."""
+        font = self._font_path
         if font and Path(font).is_file():
             try:
-                self.decoder = FontDecoder(font)
+                return FontDecoder(font)
             except (OSError, ValueError):
                 logger.warning("Could not load game font for name model correction")
+        return None
 
     @staticmethod
     def available() -> bool:
@@ -377,7 +469,7 @@ class NameModelReader:
 
     @screen_reader
     def read(self, frame: np.ndarray, result: dict) -> dict:
-        """Replace legacy names using every located row, retaining rank evidence."""
+        """Read names in the located rows while retaining their rank evidence."""
         if result.get("type") != "race" or not result.get("row_centers") or not self._start():
             return result
         h, w = frame.shape[:2]
@@ -421,21 +513,28 @@ class NameModelReader:
         if colored:
             tagged = {name[:2].casefold() for name in adjusted
                       if len(name) >= 3 and name[:2].isalpha() and name[2] in "²Σ"}
-            recovered = [(_recover_short_tagged_tail(crop, name)
+            recovered = [(_recover_short_tagged_tail(crop, name, self.predict_crops)
                           if name[:2].casefold() in tagged else name)
                          for (_, crop), name in zip(rows, adjusted)]
             if recovered != adjusted:
                 adjusted = correct_colored_board(
                     [(crop, name) for (_, crop), name in zip(rows, recovered)], self.decoder)
-            adjusted = [_restore_visible_word_gap(crop, name)
-                        for (_, crop), name in zip(rows, adjusted)]
+        adjusted = [_restore_visible_word_gap(crop, name, self.predict_crops)
+                    for (_, crop), name in zip(rows, adjusted)]
         glyph_reviews = dict(result.get("glyph_reviews", {}))
         for (rank, crop), (raw_name, confidence), name in zip(rows, predictions, adjusted):
+            if colored and (confidence < .30 or len(name) < 2 and confidence < .8):
+                recovered, recovered_confidence = _read_separated_glyphs(crop, self.predict_crops, self.decoder)
+                if recovered:
+                    name, confidence = recovered, recovered_confidence
             name = _correct_zero(crop, name.strip(), self.decoder)
             font_checked = name
             name = _correct_short_one(crop, name, self.decoder)
             name = _recover_short_missing_i(crop, name, self.decoder)
             name = _correct_dotted_initial_zero(crop, name, self.decoder)
+            if not colored:
+                name = _retry_dark_glyphs(crop, name, self.predict_crops)
+                name = _correct_tall_x(crop, name)
             if (len(name) >= 2 and confidence >= .3) or (len(name) == 1 and confidence >= .8):
                 names[rank] = name
                 confidences[rank] = confidence * 100

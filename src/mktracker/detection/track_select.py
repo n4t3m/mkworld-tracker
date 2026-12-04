@@ -7,34 +7,10 @@ import cv2
 import numpy as np
 
 from mktracker.frame_geometry import screen_reader
-import pytesseract
 
 from mktracker.detection.course_model import read_course_banner_model
-from mktracker.detection.tracks import course_text_candidates, match_track_name
 
 logger = logging.getLogger(__name__)
-
-# OCR the right ~60% of the frame at scale. The track-name banner moves with
-# the selected island/cursor, so we can't pin it to a fixed sub-rectangle —
-# instead we sparse-OCR a wide region and fuzzy-match every line.
-_RIGHT_REGION_X = 0.40
-
-# Scale factor applied before OCR (small text needs upscaling).
-_OCR_SCALE = 2
-
-# Threshold for white banner text. The banner is white on a dark translucent
-# rounded rectangle; values >=200 pull just the glyphs.
-_TEXT_THRESHOLD = 200
-
-# PSM modes tried in order. 11 = sparse text (good for finding a stray banner
-# in scenery), 6 = uniform block, 7 = single line.
-_PSM_MODES = (11, 6, 7)
-
-# Minimum similarity (0-1) for fuzzy matching against the track list. Set
-# tight: real banner OCR consistently returns ratio >=0.95 across all
-# fixtures, while incidental text on results screens (character names, etc.)
-# tops out around 0.8.
-_MATCH_CUTOFF = 0.85
 
 # Seconds to skip detection after a confirmed match.
 _COOLDOWN_SECONDS = 15.0
@@ -47,7 +23,7 @@ _COOLDOWN_SECONDS = 15.0
 # in-race overlays (3D scenery) do not. Real fixtures land at 0.43-0.92, but
 # real in-game frames can dip to ~0.30 (e.g. transition states with a not-
 # yet-fully-rendered panel), so this threshold alone isn't sufficient to
-# reject voting screens whose island scenery happens to be periodic — the
+# reject voting screens whose island scenery happens to be periodic â€” the
 # multi-canonical-match check in ``read_track_name`` handles that case.
 _PANEL_STRIP_X1 = 0.05
 _PANEL_STRIP_X2 = 0.30
@@ -57,7 +33,7 @@ _PANEL_PERIOD_MAX_LAG = 180
 _PANEL_AUTOCORR_MIN = 0.30
 
 # Secondary check: count rows in the left strip whose horizontal-edge
-# response (Sobel-Y, top-decile threshold) spans ≥40% of the strip width.
+# response (Sobel-Y, top-decile threshold) spans â‰¥40% of the strip width.
 # Player-list pills produce wide flat top/bottom edges that span the panel;
 # 3D gameplay scenery and voting-screen world-map graphics produce shorter,
 # more diagonal edges. Across all 16 positive fixtures this score is 47-98;
@@ -71,19 +47,7 @@ _PANEL_MIN_LONG_EDGES = 45
 
 
 class TrackSelectDetector:
-    """Detects the Mario Kart track-selection screen and reads the track name.
-
-    The track-name banner can appear anywhere on the right-side map (it
-    follows the selected island), so OCR sparse-scans the right ~60% and
-    fuzzy-matches every line against the canonical track list with a tight
-    cutoff. To reject look-alike screens whose text *also* fuzzy-matches a
-    canonical name (the voting screen has 3-5 candidate banners; the in-race
-    track-name overlay has one), ``has_player_panel`` requires a periodic
-    pill-row pattern in the left panel area as a screen pre-check.
-
-    The state machine guards calls to ``detect()`` by game state and applies
-    the cooldown after a successful match.
-    """
+    """Detect the selected course on the map beside the player panel."""
 
     def __init__(self, name_reader=None) -> None:
         self._last_match_time: float = 0.0
@@ -101,10 +65,10 @@ class TrackSelectDetector:
 
         Two checks combined:
 
-        1. Autocorrelation peak in the row-brightness profile — pill rows
+        1. Autocorrelation peak in the row-brightness profile â€” pill rows
            give a strong periodic signal; smooth scenery does not.
-        2. Count of rows whose horizontal Sobel-Y response spans ≥40% of
-           the strip width — pill top/bottom edges produce wide horizontal
+        2. Count of rows whose horizontal Sobel-Y response spans â‰¥40% of
+           the strip width â€” pill top/bottom edges produce wide horizontal
            lines, but 3D scenery edges are shorter and more diagonal.
 
         The autocorr alone leaks on gameplay frames whose scenery happens
@@ -152,53 +116,8 @@ class TrackSelectDetector:
 
     @screen_reader
     def read_track_name(self, frame: np.ndarray) -> tuple[str, float] | None:
-        """OCR the track-name banner anywhere in the right region.
-
-        Returns ``(canonical_name, similarity)`` or ``None``. Tries multiple
-        PSM modes and joins adjacent fragments because Tesseract sometimes
-        splits the banner across two lines. Returns ``None`` if more than one
-        distinct canonical track name is visible in the right region — this
-        rejects the voting screen, which displays 3-5 candidate banners that
-        each fuzzy-match a canonical name (e.g. Choco Mountain + Toad's
-        Factory + Starview Peak), versus the track-select screen which only
-        shows the single selected banner.
-        """
-        if self._name_reader is not None and not self._name_reader.disabled:
-            return read_course_banner_model(frame, self._name_reader)
-        h, w = frame.shape[:2]
-        roi = frame[:, int(w * _RIGHT_REGION_X) :]
-        roi_up = cv2.resize(
-            roi, None, fx=_OCR_SCALE, fy=_OCR_SCALE, interpolation=cv2.INTER_CUBIC
-        )
-        gray = cv2.cvtColor(roi_up, cv2.COLOR_BGR2GRAY)
-        _, thresh = cv2.threshold(gray, _TEXT_THRESHOLD, 255, cv2.THRESH_BINARY)
-
-        candidates: list[str] = []
-        for psm in _PSM_MODES:
-            text = pytesseract.image_to_string(thresh, config=f"--psm {psm}")
-            candidates.extend(course_text_candidates(
-                [line.strip() for line in text.splitlines() if line.strip()]
-            ))
-
-        best_name: str | None = None
-        best_ratio = 0.0
-        matched_names: set[str] = set()
-        for cand in candidates:
-            match = match_track_name(cand, cutoff=_MATCH_CUTOFF)
-            if match is None:
-                continue
-            name, ratio = match
-            matched_names.add(name)
-            if ratio > best_ratio:
-                best_name, best_ratio = name, ratio
-
-        if best_name is None:
-            return None
-        if len(matched_names) >= 2:
-            # Multiple distinct canonical names visible → voting screen, not
-            # track-select. Bail without committing to any one of them.
-            return None
-        return best_name, best_ratio
+        """Read a single recognized course from the map banner."""
+        return read_course_banner_model(frame, self._name_reader)
 
     @screen_reader
     def detect(self, frame: np.ndarray) -> dict | None:

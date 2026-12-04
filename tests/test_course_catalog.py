@@ -21,13 +21,10 @@ ADDED_COURSES = (
 @pytest.mark.parametrize("wrapped", [False, True])
 def test_added_courses_in_live_and_video_ocr(monkeypatch, name, wrapped):
     lines = name.rsplit(" ", 1) if wrapped else [name]
-    monkeypatch.setattr("pytesseract.image_to_string", lambda *a, **kw: "\n".join(lines))
-    monkeypatch.setattr("pytesseract.image_to_data", lambda *a, **kw: {
-        "text": lines, "conf": [95] * len(lines),
-        "block_num": [1] * len(lines), "par_num": [1] * len(lines),
-        "line_num": list(range(len(lines))),
-    })
     frame = np.zeros((180, 320, 3), dtype=np.uint8)
+    monkeypatch.setattr("mktracker.detection.course_model.course_banner_crops", lambda _: [frame] * len(lines))
+    monkeypatch.setattr("mktracker.detection.course_model.predict_local_crops",
+                        lambda _: [(line, .95) for line in lines])
     detector = TrackSelectDetector()
     monkeypatch.setattr(detector, "has_player_panel", lambda f: True)
     assert detector.detect(frame) == {"track_name": name}
@@ -45,9 +42,11 @@ def test_unknown_numbers_are_not_replaced_with_known_courses(label):
 
 
 def test_voting_screen_with_original_and_variant_is_rejected(monkeypatch):
-    monkeypatch.setattr("pytesseract.image_to_string",
-                        lambda *a, **kw: "Airship Fortress\nAirship Fortress 2")
-    assert TrackSelectDetector().read_track_name(np.zeros((180, 320, 3), dtype=np.uint8)) is None
+    frame = np.zeros((180, 320, 3), dtype=np.uint8)
+    monkeypatch.setattr("mktracker.detection.course_model.course_banner_crops", lambda _: [frame, frame])
+    monkeypatch.setattr("mktracker.detection.course_model.predict_local_crops",
+                        lambda _: [("Airship Fortress", .95), ("Airship Fortress 2", .95)])
+    assert TrackSelectDetector().read_track_name(frame) is None
 
 
 def test_catalog_has_all_courses_without_duplicates():

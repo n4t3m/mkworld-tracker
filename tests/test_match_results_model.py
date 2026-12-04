@@ -197,13 +197,21 @@ def test_model_reads_complete_two_team_24p_card(detector):
     assert any(player.name == "Baby Mario" for player in saved.players)
 
 
-def test_model_keeps_legacy_on_mismatched_room_size(detector):
-    """The old fixture labels a 24-player card as 12 players."""
+def test_model_rejects_final_card_when_room_size_does_not_match(detector):
+    """A 24-player card must not yield a partial 12-player final."""
     frame = cv2.imread(str(_FIXTURES / "20260329_174714.png"))
     assert frame is not None
     result = detector.detect(frame, teams="Two Teams", player_count=12)
-    assert result is not None
-    assert len(result["results"]) >= 9
+    assert result is None
+
+
+def test_model_team_totals_accept_four_digits():
+    from mktracker.detection.match_results_model import read_team_total_cells
+
+    frame = np.zeros((1080, 1920, 3), dtype=np.uint8)
+    totals = read_team_total_cells(frame, "two_teams_large",
+                                  lambda _: [("1051", .98), ("677", .97)])
+    assert totals == [1051, 677]
 
 
 def test_saved_final_card_uses_model_when_roster_verifies_every_name():

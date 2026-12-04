@@ -127,22 +127,18 @@ Startup and **Refresh** list device names without starting video streams.
 Choose a source explicitly to start capture; the first camera is not opened
 automatically. Refresh keeps an already selected device when it is still listed.
 
-### Tesseract OCR
+### Local OCR checkpoints
 
-The program utilizes the Tesseract binary for OCR. It must be installed separately prior to running this application.
-
-- **Windows**: install via the [UB Mannheim build](https://github.com/UB-Mannheim/tesseract/wiki). The default install location (`C:\Program Files\Tesseract-OCR\`) is auto-detected. If you install it anywhere else, add that directory to your `PATH`.
-- **macOS**: `brew install tesseract`
-- **Linux**: `sudo apt install tesseract-ocr` (or your distro's equivalent)
-
-Install Tesseract even when using trained checkpoints: it remains the fallback
-for layouts the local models do not recognize and for several glyph checks.
+Set up both [trained local OCR checkpoints](#trained-local-ocr) for automatic
+reading of room rules, course names, player names, placements, and scores.
+The dark checkpoint reads room rules, course labels, and neutral scoreboards.
+The color checkpoint reads colored scoreboards, team totals, and preview rosters.
+Video playback and local HUD readings are available before installing them.
 
 ### Gemini API key (optional but strongly recommended)
 
 The app uses local OCR and, when configured, Gemini to detect game state.
-Configured trained checkpoints handle many local text fields; Tesseract handles
-unrecognized layouts and systems without those checkpoints. Live race rank uses
+The trained checkpoints read game text locally. Live race rank uses
 the dark checkpoint with local HUD-shape corroboration; Gemini handles frames
 without a reliable local rank when an API key is configured. Race results use trained
 readers first for 12-player two-team and 24-player team or no-team rooms with a full
@@ -150,7 +146,7 @@ roster; complete, roster-checked final cards do likewise. The 24-player
 final-card model runs in the background for no-team and two-, three-, or
 four-team rooms. Incomplete or unsupported reads use Gemini.
 
-The Gemini models we use are **free** on Google AI Studio's free tier. Grab a key from [Google AI Studio](https://aistudio.google.com/app/apikey) and paste it into the **Settings** tab in the app; it'll be persisted to a local `.env` file. Without a key, the app still runs but falls back to OCR for everything.
+The Gemini models we use are **free** on Google AI Studio's free tier. Grab a key from [Google AI Studio](https://aistudio.google.com/app/apikey) and paste it into the **Settings** tab in the app; it'll be persisted to a local `.env` file. With the local checkpoints configured, tracking can run without an API key.
 
 Suggested models (configurable from the Settings tab):
 
@@ -172,7 +168,7 @@ This modified version has been tested on Windows. macOS and Linux capture-card
 access and OCR setup still need platform verification.
 
 Dependencies are managed with [uv](https://docs.astral.sh/uv/). Install Python
-3.10 or newer, uv, and Tesseract as described above. From the repository root,
+3.10 or newer and uv as described above. From the repository root,
 install the application environment once on each computer:
 
 ```sh
@@ -397,8 +393,7 @@ panel. **Refresh Names** re-reads just the saved race result windows and updates
 that panel, with progress counted by race. It keeps your race timestamps and
 playback position. The local team-results reader isolates name and placement
 columns, samples the scrolling table up to four times per second, and combines
-repeated readings. A configured trained name model reads each located row;
-without it, Video Review uses the existing OCR reader. Decorative clan symbols
+repeated readings. The trained model reads each located row. Decorative clan symbols
 and occasional similar letters can still be misread; names remain OCR drafts.
 After a complete scan or **Refresh Names**, names repeated across several
 course previews can resolve clear spelling errors in result rows. The original
@@ -488,15 +483,15 @@ changes; unsupported graphs and inference failures use the dynamic reader.
 The first read still includes model startup. Live capture and tracking run on
 background workers so OCR does not block the interface. While tracking is busy,
 new frames replace old capture frames rather than building a delayed queue.
-If a checkpoint is unavailable or a screen layout is not recognized, the
-existing OCR reader remains available. Live rank checks the trained dark model
+If a checkpoint is unavailable, the fields that need it can remain unread.
+Live rank checks the trained dark model
 against the visible HUD shape, using the local shape read when the model misses
 and Gemini when no reliable local HUD rank is present. Across the two local
 VODs, the local route read all 24 finish frames at the capture timing; the 11
 24-player ranks with independent result-screen labels agreed. 12-player two-team and 24-player
 team or no-team race boards can use the local model first with complete roster
-evidence. Dark 24-player team boards without visible color bars continue to
-the existing results reader. Complete 12-player two-team final cards also use
+evidence. Dark 24-player team boards use the dark checkpoint for the visible
+text. Complete 12-player two-team final cards also use
 the local model. Live View can retry distinct final-card frames in the
 background for up to ten seconds after the first snapshot. The final card
 must contain every player row and agree with the displayed team totals.
@@ -504,7 +499,7 @@ For a 12-player two-team card with a missing or inconsistent name, Live View
 can use the race results, team colors, and saved player names to verify who
 earned each score. If more than one assignment fits, it withholds the final post.
 No-team final cards use the dark model when every name agrees with a complete
-prior race roster; obscured or partial cards continue to the existing fallback. The
+prior race roster. The
 Match History table-regeneration action also tries a roster-checked local model
 read from its saved screenshot before using Gemini when configured. The
 race-placement regeneration action does the same for verified 12-player

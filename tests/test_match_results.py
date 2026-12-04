@@ -80,16 +80,16 @@ def test_detects_no_teams_large_match_standings(filename, player_count):
 
 
 # ---------------------------------------------------------------------------
-# Two-teams 12-player final standings — must fire the two-teams detector
+# Two-team final standings in the two- and four-column layouts
 # ---------------------------------------------------------------------------
 
 @pytest.mark.parametrize(
     "filename,player_count",
     [
         ("twoteams_result.png", 12),       # CONGRATULATIONS!, 12 players, two teams
-        ("20260329_163426.png", 12),        # DRAW!, 12 players, two teams (216 vs 216)
-        ("20260329_174714.png", 12),        # CONGRATULATIONS!, 12 players, two teams
-        ("20260329_174922.png", 12),        # CONGRATULATIONS!, 12 players, two teams (duplicate frame)
+        ("20260329_163426.png", 24),        # DRAW!, two teams (216 vs 216)
+        ("20260329_174714.png", 24),        # CONGRATULATIONS!, two teams
+        ("20260329_174922.png", 24),        # CONGRATULATIONS!, two teams (duplicate frame)
     ],
 )
 def test_detects_two_teams_result_screen(filename, player_count):

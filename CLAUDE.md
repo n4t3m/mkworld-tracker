@@ -4,6 +4,8 @@
 
 Read [AGENTS.md](AGENTS.md) first for the current modified application, portable
 setup and validation. The detailed notes below include legacy detector paths.
+Game text now uses the trained local PaddleOCR checkpoints. References below
+to Tesseract describe earlier versions.
 Video Review now has separate playback/timeline state, custom-room row OCR with
 font-assisted name consensus, and local 1st–12th HUD position detection including
 fades. That position reader is not connected to live tracking. The shared course
@@ -15,7 +17,7 @@ A Python app that watches a capture card's video feed of Mario Kart and automati
 ## Tech Stack
 - **PySide6** — Qt6 GUI (video display, source selector dropdown, state label, advance/reset buttons, match settings editor, settings tab)
 - **OpenCV** (`opencv-python`) — video capture and frame processing
-- **pytesseract** — OCR via Tesseract (binary must be installed; auto-detected at `C:\Program Files\Tesseract-OCR\`). Used as fallback when no Gemini API key is configured.
+- **PaddleOCR** — trained dark and color recognizers in a separate Python environment.
 - **Pillow** — image generation for the Lorenzi-style match result table (`table_generator.py`)
 - **python-dotenv** — loads/saves `.env` for Gemini API key and model persistence
 - **Python >=3.10**, packaged with `pyproject.toml` + hatchling
@@ -38,7 +40,7 @@ src/mktracker/
 ├── capture/
 │   └── video_source.py          # Camera enumeration (DirectShow) + VideoCapture wrapper
 ├── detection/
-│   ├── __init__.py              # Shared Tesseract path auto-detection
+│   ├── local_text.py            # Shared local model access
 │   ├── match_results.py         # MatchResultDetector: final CONGRATULATIONS! screen OCR (two-teams)
 │   ├── match_settings.py        # MatchSettingsDetector + MatchSettings dataclass
 │   ├── player_reader.py         # PlayerReader: dynamic grid detection + per-cell OCR

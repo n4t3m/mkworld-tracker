@@ -7,7 +7,6 @@ from dataclasses import dataclass, field, replace
 from statistics import median
 
 import cv2
-import pytesseract
 
 from mktracker.detection.name_consensus import PlacementConsensus, name_key, similar_names
 from mktracker.detection.name_model import NameModelReader
@@ -230,10 +229,6 @@ def retry_result_gaps(
             race.result_retry = updated.retry_key
             timeline.save()
             progress(timeline)
-    except pytesseract.TesseractNotFoundError:
-        # Model-only reads remain usable where available. Leave this attempt
-        # pending if the needed fallback reader is absent.
-        return
     finally:
         cap.release()
         if dark is not None:
@@ -394,8 +389,6 @@ def recover_missing_boards(
         if not cancelled():
             timeline.missing_board_scan_key = _missing_board_key(timeline)
             timeline.save()
-    except pytesseract.TesseractNotFoundError:
-        return
     finally:
         cap.release()
         if dark is not None:

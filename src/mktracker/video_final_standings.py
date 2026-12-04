@@ -7,14 +7,14 @@ from difflib import SequenceMatcher
 import unicodedata
 
 import cv2
-import pytesseract
 
+from mktracker.detection.local_text import predict_local_crops
 from mktracker.detection.match_results import MatchResultDetector
 from mktracker.detection.match_results_model import (
     _LAYOUTS, _small_team_x_shift, final_card_layout, read_final_standings_rows,
 )
 from mktracker.detection.name_model import NameModelReader
-from mktracker.detection.team_results import _band_team_color, _bands, _layout_shift, _plus_rows, _read_sheet, _sheet
+from mktracker.detection.team_results import _band_team_color, _bands, _layout_shift, _plus_rows
 from mktracker.match_record import FinalStandings
 from mktracker.player_placements import placement_players, video_placement_races
 from mktracker.recording_score import accounts_for_missing_points, recording_score_target
@@ -81,7 +81,9 @@ def _score(text: str) -> int | None:
     return int(text) if text.isascii() and text.isdecimal() and 1 <= len(text) <= 3 else None
 
 
-def _read_cell(crop, color: str | None, *, digits: bool = False) -> str:
+def _read_cell(crop, color: str | None, *, digits: bool = False, reader=None) -> str:
+    if not crop.size:
+        return ""
     binarize = {
         "red": MatchResultDetector._binarise_red,
         "blue": MatchResultDetector._binarise_blue,
@@ -90,12 +92,19 @@ def _read_cell(crop, color: str | None, *, digits: bool = False) -> str:
         None: MatchResultDetector._binarise_no_teams,
     }[color]
     binary = binarize(crop)
-    if binary is None or not binary.size:
-        return ""
-    expanded = cv2.resize(binary, None, fx=2, fy=2, interpolation=cv2.INTER_CUBIC)
-    expanded = cv2.copyMakeBorder(expanded, 14, 14, 14, 14, cv2.BORDER_CONSTANT, value=255)
-    config = "--psm 7" + (" -c tessedit_char_whitelist=0123456789" if digits else "")
-    return pytesseract.image_to_string(expanded, config=config).strip()
+    crops = [crop]
+    if binary is not None and binary.size:
+        crops.append(binary)
+    width = 64 if digits else 320
+    if reader is None:
+        readings = predict_local_crops(crops, color=color is not None, width=width)
+    else:
+        readings = reader.predict_crops(crops, width=width)
+    for text, confidence in readings:
+        text = text.strip()
+        if confidence >= .65 and text and (not digits or _score(text) is not None):
+            return text
+    return ""
 
 
 def _card_rows(frame, mode, room_size, roster, reader):
@@ -117,10 +126,10 @@ def _card_rows(frame, mode, room_size, roster, reader):
                 # A compact binarized crop recovers names lost in the wide
                 # chevron pattern, such as Will on the October blue card.
                 name_crop = frame[center - 23:center + 23, left + shift:min(right, left + 247) + shift]
-                name = roster.resolve(_read_cell(name_crop, color), color)
+                name = roster.resolve(_read_cell(name_crop, color, reader=reader), color)
             if points is None:
                 score_crop = frame[center - 23:center + 23, score_left + shift:score_right + shift]
-                points = _score(_read_cell(score_crop, color, digits=True))
+                points = _score(_read_cell(score_crop, color, digits=True, reader=reader))
             if name is None or points is None:
                 return []
             result.append((column, row, name, points))
@@ -191,26 +200,22 @@ def _running_score_rows(frame, roster, reader):
         return []
     score_left, score_right = round(width * (.932 + shift)), round(width * (.983 + shift))
     score_crops = [frame[(a + b) // 2 - 24:(a + b) // 2 + 24, score_left:score_right] for a, b in bands]
-    if reader is not None and not reader.disabled:
-        names = reader.predict_crops([frame[a + 8:b - 5, round(width * (.69 + shift)):round(width * (.865 + shift))]
-                                      for a, b in bands])
-        scores = reader.predict_crops(score_crops, width=64)
-    else:
-        names = _read_sheet(_sheet(frame, bands, .69 + shift, .865 + shift, 730), 12)
-        scores = _read_sheet(_sheet(frame, bands, .932 + shift, .983 + shift, 148), 12, digits=True)
+    names = reader.predict_crops([frame[a + 8:b - 5, round(width * (.69 + shift)):round(width * (.865 + shift))]
+                                  for a, b in bands])
+    scores = reader.predict_crops(score_crops, width=64)
     if len(names) != 12 or len(scores) != 12:
         return []
     groups = defaultdict(list)
-    for index, (color, (raw_name, _), (raw_score, _)) in enumerate(zip(colors, names, scores)):
-        name = roster.resolve(raw_name, color)
+    for index, (color, (raw_name, name_conf), (raw_score, score_conf)) in enumerate(zip(colors, names, scores)):
+        name = roster.resolve(raw_name, color) if name_conf >= .55 else None
         a, b = bands[index]
         if name is None:
             crop = frame[max(0, a + 4):min(height, b - 4),
                          round(width * (.69 + shift)):round(width * (.82 + shift))]
-            name = roster.resolve(_read_cell(crop, color), color)
-        points = _score(raw_score)
+            name = roster.resolve(_read_cell(crop, color, reader=reader), color)
+        points = _score(raw_score) if score_conf >= .6 else None
         if points is None:
-            points = _score(_read_cell(score_crops[index], color, digits=True))
+            points = _score(_read_cell(score_crops[index], color, digits=True, reader=reader))
         if name is None or points is None:
             return []
         groups[color].append((name, points))
@@ -256,11 +261,13 @@ def scan_final_standings(timeline: VideoTimeline, *, cancelled=lambda: False, fo
                           timeline.rules_race_count == len(races) == scored
                           and (not timeline.final_team_totals or timeline.final_team_totals == recorded_totals))
     model_available = NameModelReader.available() if mode == "No Teams" else NameModelReader.color_available()
-    reader = NameModelReader(color=mode != "No Teams") if model_available else None
+    if not model_available:
+        return False
     cap = cv2.VideoCapture(timeline.source)
     if not cap.isOpened():
         cap.release()
         raise ValueError(f"Cannot open video: {timeline.source}")
+    reader = NameModelReader(color=mode != "No Teams")
     official, running = _CardVotes(), _CardVotes()
     saw_card = False
     try:
@@ -280,7 +287,7 @@ def scan_final_standings(timeline: VideoTimeline, *, cancelled=lambda: False, fo
                 saw_card = True
                 totals = {}
                 if mode != "No Teams":
-                    totals, source = read_final_team_totals(frame, teams=mode, room_size=room_size)
+                    totals, source = read_final_team_totals(frame, teams=mode, room_size=room_size, reader=reader)
                     if not totals or source != "final card":
                         continue
                     if timeline.final_result_source == "final card" and totals != timeline.final_team_totals:
@@ -290,7 +297,7 @@ def scan_final_standings(timeline: VideoTimeline, *, cancelled=lambda: False, fo
                     official.add(card, seconds, frame_id)
             elif not saw_card and seconds <= anchor + (15 if use_score_panel else 11):
                 if use_running_scores or use_score_panel:
-                    rows = _running_score_rows(frame, roster, None if use_score_panel else reader)
+                    rows = _running_score_rows(frame, roster, reader)
                     totals = timeline.final_team_totals if use_score_panel else recorded_totals
                     if board := _verified_layout(rows, mode, room_size, totals):
                         complete_match = use_running_scores and _standing_key(board) == _standing_key(race_table)
@@ -299,7 +306,7 @@ def scan_final_standings(timeline: VideoTimeline, *, cancelled=lambda: False, fo
                         )
                         if complete_match or recovered:
                             running.add(board, seconds, frame_id)
-        if cancelled():
+        if cancelled() or reader.disabled:
             return False
         card = official.verified("final card")
         if card is None and not saw_card and timeline.final_result_source != "final card":
@@ -320,9 +327,6 @@ def scan_final_standings(timeline: VideoTimeline, *, cancelled=lambda: False, fo
             timeline.final_card_status = "incomplete" if saw_card else "unavailable"
         timeline.save()
         return True
-    except pytesseract.TesseractNotFoundError:
-        return False
     finally:
         cap.release()
-        if reader is not None:
-            reader.close()
+        reader.close()

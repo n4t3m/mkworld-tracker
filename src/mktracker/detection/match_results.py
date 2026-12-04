@@ -1,54 +1,12 @@
-"""Detect and read final match results from the CONGRATULATIONS! screen.
-
-After all races are completed, the game displays a CONGRATULATIONS! screen
-with final standings showing each player's total points.
-
-Supported layouts:
-
-* **Two Teams, ≤12 players** — two side-by-side columns (red/blue) with
-  up to 6 players each.
-
-* **No Teams, ≤12 players** — single left-side column with up to 12 players.
-  Bars are grey (low saturation, mid brightness); the gold first-place bar
-  is at the top.
-
-* **No Teams, >12 players** — two columns side by side (12 + 12 layout).
-
-* **Three Teams / Four Teams** — N equal-sized columns (red/blue/yellow
-  for 3-team, +green for 4-team).  Best-effort OCR: yellow bars carry
-  dark-on-light text (BINARY_INV Otsu); green bars share the V-channel
-  unsharp pipeline used for blue.  The gold first-place bar appears in
-  the winning team's column and is only fully handled in the red column;
-  for non-red winners, the first-place player's name may misread.
-
-Readiness is checked via hue-based bar counting (coloured bars must be
-fully visible).  Names and scores are then OCR'd from each column using
-team-colour-specific binarisation:
-
-* **Red column** — R-channel Otsu, with a hybrid ``(gray>170 & blue>100)``
-  override for the gold first-place bar at the top.
-* **Blue column** — unsharp-mask on the V channel followed by Otsu.
-  Blue-bar text has only ~10 levels of V contrast with the background, so
-  name accuracy is limited (scores are more reliable).
-* **Yellow column** — ``BINARY_INV`` Otsu on grayscale.  Yellow bars
-  carry near-black text on a bright yellow background.
-* **Green column** — V-channel unsharp + Otsu, like the blue column.
-* **No-teams grey bars** — hybrid ``(gray>170 & blue>100)`` threshold,
-  which cleanly isolates white text on both grey and gold bars.
-"""
+"""Locate final result cards and read their rows with trained local OCR."""
 
 from __future__ import annotations
-
-import logging
-import re
 
 import cv2
 import numpy as np
 
 from mktracker.frame_geometry import screen_reader
-import pytesseract
-
-logger = logging.getLogger(__name__)
+from mktracker.detection.local_text import local_text_reader
 
 # Bar region — vertical extent where player bars appear (below team scores).
 _BARS_Y1 = 0.57
@@ -59,13 +17,6 @@ _LEFT_COL_X1 = 0.005
 _LEFT_COL_X2 = 0.485
 _RIGHT_COL_X1 = 0.50
 _RIGHT_COL_X2 = 0.985
-
-# Within each column, skip the left portion (rank emblem + character icon).
-_TEXT_SKIP_X = 0.28
-
-# Score zone — words with normalised x (within text region) above this
-# are classified as point totals rather than name fragments.
-_SCORE_NX_MIN = 0.60
 
 # Hue ranges for bar detection (OpenCV H is 0-179).
 _RED_HUE = (0, 35)   # includes gold first-place bar
@@ -78,28 +29,6 @@ _BAR_MIN_HEIGHT = 40         # pixels — filters team-score box edge
 
 # Gold bar — the top portion of the winning team's column.
 _GOLD_TOP_FRACTION = 0.20
-
-# OCR upscale factor.
-_UPSCALE = 3
-
-# No-teams ≤12 layout — single column occupies the left portion of the screen.
-_NT_COL_X1 = 0.00
-_NT_COL_X2 = 0.56
-_NT_BARS_Y1 = 0.18   # below CONGRATULATIONS!/NICE TRY! banner
-_NT_BARS_Y2 = 0.97
-
-# No-teams >12 layout — two columns side by side.
-# Left column: rank+icon+name+score for players 1–12.
-# Right column: rank+icon+name+score (or just score) for players 13–24.
-_NT24_LEFT_X1 = 0.00
-_NT24_LEFT_X2 = 0.48
-_NT24_RIGHT_X1 = 0.50
-_NT24_RIGHT_X2 = 0.97
-_NT24_BARS_Y1 = 0.18
-_NT24_BARS_Y2 = 0.97
-# Icon skip for >12 columns — the rank badge + avatar icon occupies a larger
-# fraction of the narrower column than in the ≤12 single-column layout.
-_NT24_TEXT_SKIP_X = 0.45
 
 # Banner readiness check — CONGRATULATIONS! / NICE TRY! banner at the top.
 # Real result screens have BOTH yellow text AND a red/orange diagonal stripe.
@@ -161,44 +90,7 @@ _TT_BANNER_GREEN_H_LO = 40
 _TT_BANNER_GREEN_H_HI = 85
 _TT_BANNER_GREEN_SAT_MIN = 100
 
-# Multi-team (3/4 teams) layout — per-team x-extent of the bars.
-#
-# The 3-team layout centres three bars across the screen with substantial
-# horizontal padding (bars span x≈0.10..0.90, leaving ~10 % blank on each
-# side).  The 4-team layout packs four bars edge-to-edge (x≈0..1.00).  These
-# offsets matter for OCR — using equal-thirds for 3-team would clip the
-# right side of each red bar (where the score lives) and miss the left side
-# of each yellow bar.
-#
-# Bars y-range also varies: 3-team packs 8 players per column so bars start
-# higher (y≈0.50) than the 4-team layout's 6-per-column (y≈0.59).
-_MT_LAYOUTS: dict[int, dict] = {
-    3: {
-        "y1": 0.50,
-        "columns": (
-            (0.080, 0.400),
-            (0.340, 0.660),
-            (0.600, 0.920),
-        ),
-        "teams": ("red", "blue", "yellow"),
-        # Wider columns; rank+avatar take ~22 % to reach the name start.
-        "text_skip": 0.22,
-    },
-    4: {
-        "y1": 0.59,
-        "columns": (
-            (0.000, 0.250),
-            (0.250, 0.500),
-            (0.500, 0.750),
-            (0.750, 1.000),
-        ),
-        "teams": ("red", "blue", "yellow", "green"),
-        # Tight 4-column packing — bars span the full column, so the rank
-        # emblem + avatar only consume ~12 % of column width before the name.
-        "text_skip": 0.12,
-    },
-}
-_MT_BARS_Y2 = _BARS_Y2
+_MT_BARS_Y1 = {"Three Teams": .50, "Four Teams": .59, "Two Teams": .59}
 # Readiness threshold: total saturated-pixel fraction across the bar region.
 # The "loading" frame (banner up, no panels yet) sits well below 0.10 because
 # the only saturated content is incidental scenery.  Real loaded screens are
@@ -240,30 +132,23 @@ class MatchResultDetector:
         when the screen is not ready (still loading, wrong screen, etc.).
         """
         reader = self.dark_model if teams == "No Teams" else self.color_model
-        if reader is not None and not getattr(reader, "disabled", False):
-            model_result = self._detect_with_model(
+        if reader is not None:
+            return self._detect_with_model(
                 frame, teams=teams, player_count=player_count, reader=reader,
                 allow_missing_names=allow_missing_names)
-            if model_result is not None:
-                return model_result
         if model_only:
             return None
-        if teams == "Two Teams" and player_count <= 12:
-            return self._detect_two_teams(frame, player_count)
-        if teams == "No Teams" and player_count <= 12:
-            return self._detect_no_teams(frame, player_count)
-        if teams == "No Teams" and player_count <= 24:
-            return self._detect_no_teams_24(frame, player_count)
-        if teams == "Three Teams" and player_count <= 24:
-            return self._detect_multi_team(frame, player_count, team_count=3)
-        if teams == "Four Teams" and player_count <= 24:
-            return self._detect_multi_team(frame, player_count, team_count=4)
-        return None
+        with local_text_reader(color=teams != "No Teams") as reader:
+            if reader is None:
+                return None
+            return self._detect_with_model(
+                frame, teams=teams, player_count=player_count, reader=reader,
+                allow_missing_names=allow_missing_names)
 
     def _detect_with_model(self, frame: np.ndarray, *, teams: str,
                            player_count: int, reader, allow_missing_names: bool = False) -> dict | None:
         """Use game-layout crops after the existing non-OCR readiness checks."""
-        if not self._has_result_banner(frame, teams=teams):
+        if getattr(reader, "disabled", False) or not self._has_result_banner(frame, teams=teams):
             return None
         h, w = frame.shape[:2]
         require_complete_card = False
@@ -278,156 +163,18 @@ class MatchResultDetector:
             require_complete_card = (self._count_bars(left, _RED_HUE) < per_team
                                      or self._count_bars(right, _BLUE_HUE) < per_team)
         elif teams in ("Three Teams", "Four Teams", "Two Teams"):
-            y1 = _MT_LAYOUTS[3]["y1"] if teams == "Three Teams" else _MT_LAYOUTS[4]["y1"]
-            if not self._multi_team_bars_ready(frame[int(h * y1):int(h * _MT_BARS_Y2), :]):
+            y1 = _MT_BARS_Y1[teams]
+            if not self._multi_team_bars_ready(frame[int(h * y1):int(h * _BARS_Y2), :]):
                 return None
         from mktracker.detection.match_results_model import read_final_standings_rows
         rows = read_final_standings_rows(
             frame, teams=teams, player_count=player_count, reader=reader,
             allow_missing_names=allow_missing_names)
-        minimum_rows = player_count if require_complete_card else max(3, (player_count * 3 + 3) // 4)
+        minimum_rows = player_count if require_complete_card else min(player_count, max(3, (player_count * 3 + 3) // 4))
         if len(rows) < minimum_rows:
             return None
         return {"results": [(name, score) for _, _, name, score in rows],
                 "model_rows": rows}
-
-    # ------------------------------------------------------------------
-    # Two-team layout (≤12 players)
-    # ------------------------------------------------------------------
-
-    def _detect_two_teams(
-        self, frame: np.ndarray, player_count: int,
-    ) -> dict | None:
-        h, w = frame.shape[:2]
-        per_team = max(player_count // 2, 1)
-
-        y1, y2 = int(h * _BARS_Y1), int(h * _BARS_Y2)
-
-        left_col = frame[y1:y2, int(w * _LEFT_COL_X1):int(w * _LEFT_COL_X2)]
-        right_col = frame[y1:y2, int(w * _RIGHT_COL_X1):int(w * _RIGHT_COL_X2)]
-
-        # Readiness check — require expected number of coloured bars.
-        left_bars = self._count_bars(left_col, _RED_HUE)
-        right_bars = self._count_bars(right_col, _BLUE_HUE)
-
-        if left_bars < per_team or right_bars < per_team:
-            logger.debug(
-                "Match results not ready: bars %d/%d (need %d per team)",
-                left_bars, right_bars, per_team,
-            )
-            return None
-
-        # OCR each column with team-specific binarisation.
-        left_results = self._read_column(left_col, team="red")
-        right_results = self._read_column(right_col, team="blue")
-
-        all_results = left_results[:per_team] + right_results[:per_team]
-        return {"results": all_results}
-
-    # ------------------------------------------------------------------
-    # No-teams layout (≤12 players, single left column)
-    # ------------------------------------------------------------------
-
-    def _detect_no_teams(
-        self, frame: np.ndarray, player_count: int,
-    ) -> dict | None:
-        h, w = frame.shape[:2]
-
-        # Readiness check — yellow CONGRATULATIONS!/NICE TRY! banner at top.
-        if not self._has_result_banner(frame):
-            logger.debug("No-teams match results not ready: banner not detected")
-            return None
-
-        y1 = int(h * _NT_BARS_Y1)
-        y2 = int(h * _NT_BARS_Y2)
-        x1 = int(w * _NT_COL_X1)
-        x2 = int(w * _NT_COL_X2)
-
-        col = frame[y1:y2, x1:x2]
-        results = self._read_no_teams_column(col)
-        return {"results": results}
-
-    # ------------------------------------------------------------------
-    # No-teams layout (>12 players, two columns)
-    # ------------------------------------------------------------------
-
-    def _detect_no_teams_24(
-        self, frame: np.ndarray, player_count: int,
-    ) -> dict | None:
-        h, w = frame.shape[:2]
-
-        if not self._has_result_banner(frame):
-            logger.debug("No-teams 24p match results not ready: banner not detected")
-            return None
-
-        y1 = int(h * _NT24_BARS_Y1)
-        y2 = int(h * _NT24_BARS_Y2)
-
-        left_col = frame[y1:y2, int(w * _NT24_LEFT_X1):int(w * _NT24_LEFT_X2)]
-        right_col = frame[y1:y2, int(w * _NT24_RIGHT_X1):int(w * _NT24_RIGHT_X2)]
-
-        left_results = self._read_no_teams_column(left_col, text_skip=_NT24_TEXT_SKIP_X)
-        right_results = self._read_no_teams_column(right_col, text_skip=_NT24_TEXT_SKIP_X)
-
-        # Odd room sizes place the extra player in the left column.
-        left_count = (player_count + 1) // 2
-        all_results = left_results[:left_count] + right_results[:player_count - left_count]
-        return {"results": all_results}
-
-    # ------------------------------------------------------------------
-    # Multi-team layout (3/4 teams) — N equal-width columns, best-effort OCR
-    # ------------------------------------------------------------------
-
-    def _detect_multi_team(
-        self, frame: np.ndarray, player_count: int, *, team_count: int,
-    ) -> dict | None:
-        """Best-effort OCR of a 3-team or 4-team CONGRATULATIONS! screen.
-
-        Layout: N equal-width columns spanning the full frame, each
-        containing rank+icon+name+score rows for that team's players.
-        Per-team binarisation is chosen by column index — red/blue use
-        the existing 2-team strategies; yellow uses ``BINARY_INV`` Otsu
-        because the bars carry dark text on a bright yellow background;
-        green reuses the V-channel unsharp+Otsu strategy used for blue.
-
-        The first-place player's bar is always gold, regardless of which
-        team won.  The red column already handles this via the existing
-        gold override; for non-red columns the gold bar may slightly
-        misread the winning player's name (best-effort, not a hard
-        guarantee).
-
-        Returns ``None`` if the banner is not yet visible OR the
-        team-score panels and bars beneath it haven't loaded — the
-        screen briefly shows just the banner before the rest fades in.
-        """
-        teams_label = "Three Teams" if team_count == 3 else "Four Teams"
-        if not self._has_result_banner(frame, teams=teams_label):
-            logger.debug(
-                "%s match results not ready: banner not detected", teams_label,
-            )
-            return None
-
-        h, w = frame.shape[:2]
-        layout = _MT_LAYOUTS[team_count]
-        y1, y2 = int(h * layout["y1"]), int(h * _MT_BARS_Y2)
-        bars = frame[y1:y2, :]
-        if not self._multi_team_bars_ready(bars):
-            logger.debug(
-                "%s match results not ready: bar region under-saturated",
-                teams_label,
-            )
-            return None
-
-        per_team = max(player_count // team_count, 1)
-        text_skip = layout["text_skip"]
-        all_results: list[tuple[str, int]] = []
-        for (cx1, cx2), kind in zip(layout["columns"], layout["teams"]):
-            col = bars[:, int(w * cx1):int(w * cx2)]
-            results = self._read_multi_team_column(
-                col, team=kind, text_skip=text_skip,
-            )
-            all_results.extend(results[:per_team])
-        return {"results": all_results}
 
     @staticmethod
     def _multi_team_bars_ready(bars: np.ndarray) -> bool:
@@ -441,83 +188,6 @@ class MatchResultDetector:
         hsv = cv2.cvtColor(bars, cv2.COLOR_BGR2HSV)
         saturated = (hsv[:, :, 1] > 120) & (hsv[:, :, 2] > 80)
         return float(saturated.mean()) >= _MT_BAR_REGION_SAT_MIN
-
-    def _read_multi_team_column(
-        self, col_img: np.ndarray, *, team: str, text_skip: float,
-    ) -> list[tuple[str, int]]:
-        """Read player names and scores from one team's column."""
-        ch, cw = col_img.shape[:2]
-        text_x1 = int(cw * text_skip)
-        text_region = col_img[:, text_x1:]
-        tw = text_region.shape[1]
-
-        if team == "red":
-            binary = self._binarise_red(text_region)
-        elif team == "blue":
-            binary = self._binarise_blue(text_region)
-        elif team == "yellow":
-            binary = self._binarise_yellow(text_region)
-        elif team == "green":
-            binary = self._binarise_green(text_region)
-        else:
-            raise ValueError(f"Unknown team kind: {team!r}")
-
-        up = cv2.resize(
-            binary, None, fx=_UPSCALE, fy=_UPSCALE,
-            interpolation=cv2.INTER_CUBIC,
-        )
-
-        data = pytesseract.image_to_data(
-            up, config="--psm 6",
-            output_type=pytesseract.Output.DICT,
-        )
-        words = self._extract_words(data, tw)
-        rows = self._group_into_rows(words)
-
-        results: list[tuple[str, int]] = []
-        for row in rows:
-            name, score = self._parse_row(row)
-            if name and score is not None:
-                results.append((name, score))
-        return results
-
-    def _read_no_teams_column(
-        self, col_img: np.ndarray, *, text_skip: float = _TEXT_SKIP_X,
-    ) -> list[tuple[str, int]]:
-        """Read player names and scores from the no-teams single column."""
-        ch, cw = col_img.shape[:2]
-
-        # Skip rank emblem + avatar icon on the left.
-        text_x1 = int(cw * text_skip)
-        text_region = col_img[:, text_x1:]
-        tw = text_region.shape[1]
-
-        binary = self._binarise_no_teams(text_region)
-
-        up = cv2.resize(
-            binary, None, fx=_UPSCALE, fy=_UPSCALE,
-            interpolation=cv2.INTER_CUBIC,
-        )
-
-        data = pytesseract.image_to_data(
-            up, config="--psm 6",
-            output_type=pytesseract.Output.DICT,
-        )
-
-        words = self._extract_words(data, tw)
-        rows = self._group_into_rows(words)
-
-        results: list[tuple[str, int]] = []
-        for row in rows:
-            name, score = self._parse_row(row)
-            if name and score is not None:
-                results.append((name, score))
-
-        return results
-
-    # ------------------------------------------------------------------
-    # Bar detection via hue
-    # ------------------------------------------------------------------
 
     @staticmethod
     def _count_bars(col_img: np.ndarray, hue_range: tuple[int, int]) -> int:
@@ -732,49 +402,6 @@ class MatchResultDetector:
     # Column OCR
     # ------------------------------------------------------------------
 
-    def _read_column(
-        self, col_img: np.ndarray, *, team: str,
-    ) -> list[tuple[str, int]]:
-        """Read player names and scores from a single column of bars."""
-        ch, cw = col_img.shape[:2]
-
-        # Skip icon area on the left.
-        text_x1 = int(cw * _TEXT_SKIP_X)
-        text_region = col_img[:, text_x1:]
-        tw = text_region.shape[1]
-
-        # Team-specific binarisation.
-        if team == "red":
-            binary = self._binarise_red(text_region)
-        else:
-            binary = self._binarise_blue(text_region)
-
-        # Upscale for better OCR.
-        up = cv2.resize(
-            binary, None, fx=_UPSCALE, fy=_UPSCALE,
-            interpolation=cv2.INTER_CUBIC,
-        )
-
-        data = pytesseract.image_to_data(
-            up, config="--psm 6",
-            output_type=pytesseract.Output.DICT,
-        )
-
-        words = self._extract_words(data, tw)
-        rows = self._group_into_rows(words)
-
-        results: list[tuple[str, int]] = []
-        for row in rows:
-            name, score = self._parse_row(row)
-            if name and score is not None:
-                results.append((name, score))
-
-        return results
-
-    # ------------------------------------------------------------------
-    # Binarisation strategies
-    # ------------------------------------------------------------------
-
     @staticmethod
     def _binarise_red(text_region: np.ndarray) -> np.ndarray:
         """R-channel Otsu for red bars, hybrid threshold for gold bar."""
@@ -824,7 +451,7 @@ class MatchResultDetector:
         Yellow team bars carry near-black text on a bright yellow
         background, the opposite polarity from red/blue/green where
         text is white-on-colour.  Plain Otsu would emit black text on a
-        white background and Tesseract would invert it back, but
+        white background can be inverted, but
         ``THRESH_BINARY_INV`` is more deterministic and avoids the
         thresholding ambiguity when the gold first-place bar is at the
         column top (gold is bright and yellow-ish — Otsu still picks
@@ -875,70 +502,3 @@ class MatchResultDetector:
     # ------------------------------------------------------------------
     # Word extraction and row parsing
     # ------------------------------------------------------------------
-
-    @staticmethod
-    def _extract_words(data: dict, text_width: int) -> list[dict]:
-        """Extract OCR words with normalised positions."""
-        words = []
-        for i in range(len(data["text"])):
-            text = data["text"][i].strip()
-            conf = int(data["conf"][i])
-            if not text or conf < 15:
-                continue
-            ox = data["left"][i] / _UPSCALE
-            ow = data["width"][i] / _UPSCALE
-            oy = data["top"][i] / _UPSCALE
-            oh = data["height"][i] / _UPSCALE
-            cx = (ox + ow / 2) / text_width
-            words.append({
-                "text": text,
-                "nx": cx,
-                "y": oy + oh / 2,
-                "conf": conf,
-            })
-        return words
-
-    @staticmethod
-    def _group_into_rows(words: list[dict]) -> list[list[dict]]:
-        """Group words into rows by y-proximity."""
-        if not words:
-            return []
-        words.sort(key=lambda w: w["y"])
-        rows: list[list[dict]] = [[words[0]]]
-        for w in words[1:]:
-            if abs(w["y"] - rows[-1][-1]["y"]) > 20:
-                rows.append([w])
-            else:
-                rows[-1].append(w)
-        return rows
-
-    @staticmethod
-    def _parse_row(
-        row_words: list[dict],
-    ) -> tuple[str | None, int | None]:
-        """Return ``(name, score)`` from a row of OCR words."""
-        row_words.sort(key=lambda w: w["nx"])
-        name_parts: list[str] = []
-        score: int | None = None
-
-        for w in row_words:
-            text = w["text"]
-            nx = w["nx"]
-
-            # Score zone (right side of bar).
-            if nx > _SCORE_NX_MIN:
-                clean = re.sub(r"[^0-9]", "", text)
-                if clean:
-                    try:
-                        score = int(clean)
-                    except ValueError:
-                        pass
-                continue
-
-            # Name zone.
-            clean = re.sub(r"[^A-Za-z0-9\s'\-=._]", "", text).strip()
-            if clean and not (len(clean) == 1 and clean.isdigit()):
-                name_parts.append(clean)
-
-        name = " ".join(name_parts) if name_parts else None
-        return name, score

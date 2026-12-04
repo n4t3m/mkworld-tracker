@@ -1,6 +1,7 @@
 """Locate the map's course banner and read it with a trained recognizer."""
 from __future__ import annotations
 
+import re
 from typing import TYPE_CHECKING
 
 import cv2
@@ -8,7 +9,8 @@ import numpy as np
 
 from mktracker.frame_geometry import screen_reader
 
-from mktracker.detection.tracks import match_track_name
+from mktracker.detection.local_text import predict_local_crops
+from mktracker.detection.tracks import course_text_candidates, match_track_name
 
 if TYPE_CHECKING:
     from mktracker.detection.name_model import NameModelReader
@@ -44,15 +46,18 @@ def course_banner_crops(frame: np.ndarray) -> list[np.ndarray]:
     return [crop for _, _, crop in sorted(candidates)]
 
 
-def read_course_banner_model(frame: np.ndarray, reader: NameModelReader) -> tuple[str, float] | None:
+def read_course_banner_model(
+    frame: np.ndarray, reader: NameModelReader | None = None, *, allow_presets: bool = False,
+) -> tuple[str, float] | None:
     crops = course_banner_crops(frame)
     if not crops:
         return None
-    predictions = reader.predict_crops(crops)
+    predictions = reader.predict_crops(crops) if reader is not None else predict_local_crops(crops)
+    lines = {text.strip(): confidence for text, confidence in predictions
+             if confidence >= .65 and text.strip()}
     matches: dict[str, float] = {}
-    for text, confidence in predictions:
-        if confidence < .65:
-            continue
+    for text in course_text_candidates(list(lines)):
+        confidence = lines.get(text, min(lines.values()))
         match = match_track_name(text, cutoff=.85)
         if match is None:
             # The tiny retro console badge sometimes loses a letter while
@@ -65,10 +70,16 @@ def read_course_banner_model(frame: np.ndarray, reader: NameModelReader) -> tupl
         if match is not None:
             name, ratio = match
             matches[name] = max(matches.get(name, 0.0), ratio * confidence)
-    if len(matches) != 1:
-        return None
-    name, score = next(iter(matches.items()))
-    return name, score
+    if len(matches) == 1:
+        return next(iter(matches.items()))
+    if allow_presets and not matches:
+        presets = [(text, confidence) for text, confidence in lines.items()
+                   if confidence >= .75 and re.fullmatch(
+                       r"(?:SNES|N64|GBA|GCN|DS|Wii|3DS)(?:\s+[A-Za-z0-9][\w?'’.-]*){2,7}",
+                       text, re.IGNORECASE)]
+        if len(presets) == 1:
+            return presets[0]
+    return None
 
 
 @screen_reader

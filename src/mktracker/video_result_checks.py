@@ -4,19 +4,20 @@ from __future__ import annotations
 from collections import Counter
 
 import cv2
-import numpy as np
-import pytesseract
 
+from mktracker.detection.local_text import predict_local_crops
 from mktracker.detection.match_results import MatchResultDetector
-from mktracker.detection.match_results_model import _TEAM_TOTAL_CROPS, _small_team_x_shift
+from mktracker.detection.match_results_model import final_card_layout, read_team_total_cells
 from mktracker.detection.match_settings import MatchSettingsDetector
+from mktracker.detection.name_model import NameModelReader
 from mktracker.player_placements import video_placement_races
 from mktracker.team_scoring import TEAM_COLOR_ORDER, team_format_from_colors
 from mktracker.video_analysis import _at_analysis_size, _sample_window
 from mktracker.video_timeline import VideoTimeline
 
 
-def read_final_team_totals(frame, *, teams: str, room_size: int) -> tuple[dict[str, int], str]:
+def read_final_team_totals(frame, *, teams: str, room_size: int,
+                           reader: NameModelReader | None = None) -> tuple[dict[str, int], str]:
     """Read the large numbers only after recognizing the game's final card."""
     if teams not in TEAM_COLOR_ORDER:
         return {}, ""
@@ -25,33 +26,22 @@ def read_final_team_totals(frame, *, teams: str, room_size: int) -> tuple[dict[s
     if not banner and not (teams == "Two Teams" and room_size == 12
                            and MatchResultDetector.has_two_team_points_panel(frame, row_shift=panel_shift)):
         return {}, ""
-    if teams == "Two Teams":
-        layout = "two_teams_small" if room_size <= 12 else "two_teams_large"
-    else:
-        layout = teams.lower().replace(" ", "_")
-    top, bottom, limits = _TEAM_TOTAL_CROPS[layout]
-    if not banner:
-        top += round(frame.shape[0] * panel_shift)
-        bottom += round(frame.shape[0] * panel_shift)
-    shift = _small_team_x_shift(frame) if layout == "two_teams_small" else 0
-    totals = {}
-    for color, (left, right) in zip(TEAM_COLOR_ORDER[teams], limits):
-        padding = 28 if layout == "two_teams_small" else 12
-        crop = frame[top:bottom, max(0, left + shift - padding):right + shift + padding]
-        hsv = cv2.cvtColor(crop, cv2.COLOR_BGR2HSV)
-        white = cv2.inRange(hsv, np.array([0, 0, 190]), np.array([179, 110, 255]))
-        text = pytesseract.image_to_string(
-            255 - white, config="--psm 7 -c tessedit_char_whitelist=0123456789",
-        ).strip()
-        if not (text.isascii() and text.isdecimal() and 1 <= len(text) <= 3):
-            return {}, ""
-        totals[color] = int(text)
-    return (totals, "final card" if banner else "score panel") if sum(totals.values()) > 0 else ({}, "")
+    layout = final_card_layout(teams, room_size)
+    if layout is None:
+        return {}, ""
+
+    def predict(crops):
+        return reader.predict_crops(crops) if reader is not None else predict_local_crops(crops, color=True)
+
+    scores = read_team_total_cells(frame, layout, predict, panel_shift=0 if banner else panel_shift)
+    if not sum(scores):
+        return {}, ""
+    return dict(zip(TEAM_COLOR_ORDER[teams], scores)), "final card" if banner else "score panel"
 
 
 def scan_results_checks(timeline: VideoTimeline, *, cancelled=lambda: False) -> bool:
     """Read short setup and end-card windows once for an unchanged race timeline."""
-    if not timeline.complete or not timeline.races or cancelled():
+    if not timeline.complete or not timeline.races or cancelled() or not NameModelReader.available():
         return False
     last_board = next((race for race in reversed(timeline.races) if race.results is not None), None)
     boards = video_placement_races(timeline)
@@ -61,8 +51,8 @@ def scan_results_checks(timeline: VideoTimeline, *, cancelled=lambda: False) -> 
     room_size = max((board.expected or 0 for board in boards), default=0)
 
     def check_key() -> str:
-        return str((4, timeline.races[0].start, last_board.results if last_board else None,
-                    room_size, sorted(formats), timeline.rules_teams))
+        return str((5, timeline.races[0].start, last_board.results if last_board else None,
+                    room_size, sorted(formats), timeline.rules_teams, NameModelReader.color_available()))
 
     if timeline.results_check_key == check_key():
         return False
@@ -100,8 +90,6 @@ def scan_results_checks(timeline: VideoTimeline, *, cancelled=lambda: False) -> 
         timeline.results_check_key = check_key()
         timeline.save()
         return True
-    except pytesseract.TesseractNotFoundError:
-        return False
     finally:
         cap.release()
 

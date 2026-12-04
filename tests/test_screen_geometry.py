@@ -37,7 +37,9 @@ def test_finish_and_rank_readers_follow_the_game_image(filename):
 
 @pytest.mark.parametrize("filename,expected", [("peach_stadium.png", "Peach Stadium"),
                                                ("bowsers_castle_24p.png", "Bowser's Castle")])
-def test_tesseract_course_reader_and_map_locator_follow_padding(filename, expected):
+def test_model_course_reader_and_map_locator_follow_padding(filename, expected):
+    if not NameModelReader.available():
+        pytest.skip("No local dark checkpoint configured")
     frame = cv2.imread(str(FIXTURES / "track_select" / filename))
     crops = course_banner_crops(frame)
     assert crops
