@@ -11,9 +11,10 @@ import pytest
 from mktracker import state_machine as live
 from mktracker.detection.match_results_model import read_final_standings_rows
 from mktracker.live_score_evidence import live_score_evidence
-from mktracker.match_record import MatchRecord, MatchSettingsRecord, PlayerPlacement, RaceRecord
+from mktracker.match_record import MatchRecord, MatchSettingsRecord, PlayerPlacement, RaceDisconnect, RaceRecord
 from mktracker.player_placements import PLAYER_CORRECTIONS_FILE, PlayerCorrection, save_player_corrections
-from mktracker.team_scoring import MK_POINTS_12P, local_final_standings
+from mktracker.results_table import match_table_record
+from mktracker.team_scoring import MK_POINTS_11P, MK_POINTS_12P, local_final_standings
 
 
 @pytest.fixture
@@ -75,6 +76,34 @@ def test_equal_team_total_does_not_override_conflicting_player_scores(final_evid
     first, second = rows[:2]
     rows[:2] = [(*first[:3], first[3] - 1), (*second[:3], second[3] + 1)]
     assert evidence.identify_final_rows(rows) is None
+
+
+def test_disconnect_table_uses_display_edit_from_an_earlier_board(final_evidence, tmp_path):
+    record, _, _ = final_evidence
+    first, = record.races[:1]
+    other_spelling = replace(first.placements[6], name="pt★")
+    last = replace(first, race_number=3, placements=[
+        *first.placements[:6], other_spelling, *first.placements[7:],
+    ])
+    short = replace(last, race_number=2, placements=last.placements[:11],
+                    result_evidence={key: value for key, value in last.result_evidence.items() if key != "12"},
+                    disconnect=RaceDisconnect(first.placements[-1].name, "blue"))
+    rows = [(index // 6, index % 6, place.name,
+             2 * MK_POINTS_12P[index] + (MK_POINTS_11P[index] if index < 11 else 0))
+            for index, place in enumerate(last.placements)]
+    record = replace(record, settings=replace(record.settings, race_count=3),
+                     races=[first, short, last])
+    edits = {"name:p★": PlayerCorrection("optik", ("p★",))}
+    evidence = live_score_evidence(record, edits)
+    assert evidence is not None
+    resolved = evidence.identify_final_rows(rows)
+    assert resolved is not None and resolved[6][2] == "optik"
+    record = replace(record, final_standings=local_final_standings(resolved, "Two Teams", 12))
+    save_player_corrections(tmp_path / PLAYER_CORRECTIONS_FILE, edits)
+    table = match_table_record(record, tmp_path)
+    assert table.final_standings is not None
+    assert sum(row.score for row in table.final_standings.players) == 3 * 82
+    assert {row.name: row.score for row in table.final_standings.players}["optik"] == 3 * MK_POINTS_12P[6]
 
 
 def test_final_card_publishes_with_a_legacy_console_encoding(final_evidence, monkeypatch):

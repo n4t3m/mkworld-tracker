@@ -1,6 +1,6 @@
 """Corroborate Live View final-card identities with complete race scores."""
 
-from collections import Counter
+from collections import Counter, defaultdict
 from dataclasses import dataclass, replace
 from difflib import SequenceMatcher
 import unicodedata
@@ -76,48 +76,68 @@ def corroborate_live_boards(boards: list[PlacementRace], scored: set[int]) -> li
     colors = {}
     observed: dict[int, set[str]] = {}
     evidence: dict[int, set[str]] = {}
-    matched = []
-    for board in boards:
+    matched = list(boards)
+    deferred = []
+
+    def match_team(rows: list[Placement], team: set[int]) -> dict[int, Placement]:
+        options = []
+        for row in rows:
+            key = _spelling(row.name)
+            direct = {player for player, names in observed.items() if key in names}
+            possible = direct or {
+                player for player, names in observed.items()
+                if any(similar_names(key, name) for name in names)
+            }
+            if not possible:
+                spellings = _row_spellings(row)
+                possible = {player for player, aliases in evidence.items() if
+                            spellings & aliases or any(
+                                _shares_short_tag(first, second)
+                                for first in spellings for second in aliases)}
+            options.append(possible & team)
+        assignment = _unique_assignment(options)
+        if assignment is None:
+            return {}
+        results = {}
+        for index, player in assignment.items():
+            row = rows[index]
+            observed[player].add(_spelling(row.name))
+            evidence[player].update(_row_spellings(row))
+            results[row.rank] = replace(row, name=roster[player], original=row.original or row.name)
+        return results
+
+    def update_board(index: int, results: dict[int, Placement]) -> None:
+        if results:
+            board = matched[index]
+            matched[index] = replace(board, placements=tuple(
+                results.get(row.rank, row) for row in board.placements
+            ))
+
+    for index, board in enumerate(boards):
         by_rank = dict(board.team_colors)
         if (board.number not in scored or board.expected != 12 or not board.complete
                 or set(by_rank) != set(range(1, 13)) or Counter(by_rank.values()) != {"red": 6, "blue": 6}):
-            matched.append(board)
             continue
         if not roster:
             roster = {row.rank: row.name for row in board.placements}
             colors = by_rank
             observed = {row.rank: {_spelling(row.name)} for row in board.placements}
             evidence = {row.rank: _row_spellings(row) for row in board.placements}
-            matched.append(board)
             continue
 
-        results = {}
         for color in ("red", "blue"):
             rows = [row for row in board.placements if by_rank[row.rank] == color]
             team = {player for player, team_color in colors.items() if team_color == color}
-            options = []
-            for row in rows:
-                key = _spelling(row.name)
-                direct = {player for player, names in observed.items() if key in names}
-                possible = direct or {
-                    player for player, names in observed.items()
-                    if any(similar_names(key, name) for name in names)
-                }
-                if not possible:
-                    spellings = _row_spellings(row)
-                    possible = {player for player, aliases in evidence.items() if
-                                spellings & aliases or any(
-                                    _shares_short_tag(first, second)
-                                    for first in spellings for second in aliases)}
-                options.append(possible & team)
-            assignment = _unique_assignment(options)
-            if assignment is not None:
-                for index, player in assignment.items():
-                    row = rows[index]
-                    observed[player].add(_spelling(row.name))
-                    evidence[player].update(_row_spellings(row))
-                    results[row.rank] = replace(row, name=roster[player], original=row.original or row.name)
-        matched.append(replace(board, placements=tuple(results.get(row.rank, row) for row in board.placements)))
+            results = match_team(rows, team)
+            if results:
+                update_board(index, results)
+            else:
+                deferred.append((index, rows, team))
+
+    # A later board can independently link a spelling to the roster. Retry
+    # earlier rows with that evidence and the same unique team assignment.
+    for index, rows, team in deferred:
+        update_board(index, match_team(rows, team))
     return matched
 
 
@@ -188,6 +208,7 @@ def live_score_evidence(
     game = Counter()
     carried = Counter()
     matched_boards = []
+    observed_edits = defaultdict(set)
     for race, board in zip(races, boards):
         size = 11 if race.disconnect else 12
         ranks = list(range(1, size + 1))
@@ -222,13 +243,28 @@ def live_score_evidence(
         for row in board.placements:
             player = matched[row.rank]
             game[player] += (MK_POINTS_11P if size == 11 else MK_POINTS_12P)[row.rank - 1]
+            if correction := edits.get(_key(row.name)):
+                observed_edits[player].add(correction)
         if absent is not None:
             if absent in carried:
                 return None
             carried[absent] = game[absent]
-        matched_boards.append(replace(board, placements=tuple(
-            replace(row, name=names[matched[row.rank]]) for row in board.placements
-        )))
+        matched_boards.append((board, matched))
 
-    return LiveScoreEvidence(matched_boards, names, colors, aliases,
+    # A saved edit can match an earlier OCR spelling rather than the last
+    # board. Apply it after every race has uniquely established the owner.
+    owner_counts = Counter(edit for observed in observed_edits.values() for edit in observed)
+    verified_edits = {player: edit for player, observed in observed_edits.items()
+                      for edit in observed if len(observed) == 1 and owner_counts[edit] == 1}
+    corrected_names = {**names, **{player: edit.name for player, edit in verified_edits.items()}}
+    if len({_name(name) for name in corrected_names.values()} - {""}) == 12:
+        names = corrected_names
+        for player, edit in verified_edits.items():
+            aliases[player].update({_name(edit.name), *map(_name, edit.aliases)})
+
+    projected = [replace(board, placements=tuple(
+        replace(row, name=names[matched[row.rank]]) for row in board.placements
+    )) for board, matched in matched_boards]
+
+    return LiveScoreEvidence(projected, names, colors, aliases,
                              {player: {game[player], game[player] - carried[player]} for player in names})

@@ -45,6 +45,21 @@ def test_live_identity_matching_preserves_similar_players_and_substitutes():
     assert resolved[2].placements[6].name == "Replacement"
 
 
+def test_live_identity_matching_revisits_earlier_spelling_with_later_evidence():
+    colors = tuple((rank, "red" if rank <= 6 else "blue") for rank in range(1, 13))
+    teammates = tuple(Placement(rank, f"Racer {rank}") for rank in range(2, 13))
+
+    def board(number, name, alternatives=()):
+        return PlacementRace(number, "Course", (Placement(1, name, alternatives=alternatives), *teammates),
+                             (), 12, colors)
+
+    races = [board(1, "p★"), board(2, "aptuK★"), board(3, "opTuK★", ("p★",))]
+    assert corroborate_live_boards(races[:2], {1, 2})[1].placements[0].name == "aptuK★"
+
+    merged = corroborate_live_boards(races, {1, 2, 3})[1].placements[0]
+    assert (merged.name, merged.original) == ("p★", "aptuK★")
+
+
 def test_open_live_placements_follow_webhook_scores_and_late_reads(monkeypatch, tmp_path):
     monkeypatch.setattr(live.NameModelReader, "available", lambda: False)
     monkeypatch.setattr(live.NameModelReader, "color_available", lambda: False)
