@@ -129,11 +129,20 @@ automatically. Refresh keeps an already selected device when it is still listed.
 
 ### Local OCR checkpoints
 
-Set up both [trained local OCR checkpoints](#trained-local-ocr) for automatic
-reading of room rules, course names, player names, placements, and scores.
-The dark checkpoint reads room rules, course labels, and neutral scoreboards.
-The color checkpoint reads colored scoreboards, team totals, and preview rosters.
-Video playback and local HUD readings are available before installing them.
+On first launch, the app downloads both [trained local OCR checkpoints](#trained-local-ocr)
+from GitHub in the background. The status bar briefly shows **Downloading local
+OCR checkpoints…**. Open **Settings → Local OCR** to see whether the download
+is in progress, the checkpoints are installed, or the runtime needs setup.
+
+You can play, pause, and seek in recordings while the download runs. Video
+Review's built-in HUD readings are available during the download. If the
+PaddleOCR runtime is configured, Video Review waits for the download before
+starting automatic analysis.
+
+If the download fails, choose **Retry OCR Download** under **Settings → Local OCR**.
+Later launches reuse the installed bundle offline and download it again if a
+model file is missing. Set up the [separate PaddleOCR runtime](#trained-local-ocr)
+to read room rules, course names, player names, placements, and scores.
 
 ### Gemini API key (optional but strongly recommended)
 
@@ -444,8 +453,7 @@ name) and skip when no local reference font is available.
 
 The trained PaddleOCR recognizer reads names and ranks on dark race-result
 screens during initial video analysis and **Refresh Names**. A separate colored
-checkpoint handles colored result screens and preview rosters; set
-`NAME_OCR_COLOR_CONFIG` and `NAME_OCR_COLOR_CHECKPOINT` to enable it. The colored model's
+checkpoint handles colored result screens and preview rosters. The colored model's
 reads are checked against visible tag symbols and word spacing across the
 board; ambiguous raised symbols remain marked for review. Result sampling
 continues through the overall-standings transition: twelve visible rows can
@@ -469,13 +477,24 @@ screen uses all four colored bars; its shifted grid now reaches the optional
 colored model. The configured game font can check a few ambiguous `0/O` and
 `1/I` result glyphs; short-name and dotted-initial corrections are marked
 for review. Names remain drafts across recording conditions.
-Set `NAME_OCR_PYTHON` to a separate Python executable with PaddlePaddle
-installed, `NAME_OCR_PADDLEOCR` to the PaddleOCR source directory,
-`NAME_OCR_CONFIG` to the trained YAML config, and `NAME_OCR_CHECKPOINT` to its
-`.pdparams` file. Put these paths in the ignored `.env` file or environment;
-`.env.example` lists the keys. The config's `character_dict_path` must also
-point to the model's character list. The app keeps one worker loaded per
-configured checkpoint while reading result frames.
+The app installs both checkpoints, their YAML configs, and the character
+dictionary from the latest compatible stable OCR release. The first bundle is
+about 41 MiB. On Windows it is stored under
+`%LOCALAPPDATA%\MKWorld Tracker\ocr`. The same files are available from the
+[public OCR release](https://github.com/n4t3m/mkworld-tracker/releases/tag/ocr-v1.0.0).
+
+Install PaddlePaddle in a separate Python environment and install the
+requirements for the [PaddleOCR source checkout](https://github.com/PaddlePaddle/PaddleOCR/tree/dab3fe35379033fdcb2d0e9572fac0b36c9a9ebf)
+in that environment. Python 3.12 and PaddlePaddle 3.3.1 are a tested reference.
+In the ignored `.env` or your environment, set `NAME_OCR_PYTHON` to that Python
+executable and `NAME_OCR_PADDLEOCR` to the PaddleOCR source directory. Restart
+the tracker after changing the runtime paths.
+
+For a manual install, set the config and checkpoint overrides for each model
+as shown in `.env.example`. A complete pair of overrides takes precedence for
+that model. Keep the public bundle's YAMLs and dictionary in the same directory.
+The app keeps one worker loaded per configured checkpoint while reading result
+frames.
 On supported SVTR_LCNet checkpoints, the worker caches an optimized CPU
 inference graph using the same weights and input preprocessing. The cache is
 rebuilt when the checkpoint, model source, runtime version or configuration
@@ -519,8 +538,8 @@ directories are explicit; generated files under `analysis/` are ignored by Git.
 The labeled name-crop corpus, training scripts, and held-out evaluation log live
 in the separate private [mkworld-tracker-ocr](https://github.com/n4t3m/mkworld-tracker-ocr)
 repository. This tracker contains
-the runtime readers and screen-level regression fixtures; it runs without the
-training checkout. Install selected checkpoints separately as described above.
+the runtime readers and screen-level regression fixtures. The public bundle
+provides both selected checkpoints.
 
 Inspect result names at selected recording timestamps (in seconds):
 

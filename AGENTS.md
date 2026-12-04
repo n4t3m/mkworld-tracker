@@ -133,15 +133,12 @@ not a requirement; `uv sync --locked` creates `.venv` on a clean machine. Never
 copy virtual environments between computers. Windows has been exercised;
 macOS/Linux capture and OCR setup still need platform verification.
 
-For trained OCR, install the dark and color checkpoint release assets from the
-private `n4t3m/mkworld-tracker-ocr` repository. Follow that repository's README
-to generate local YAML files and `characters.txt`. Set `NAME_OCR_PYTHON` to a
-separate Python with PaddlePaddle, `NAME_OCR_PADDLEOCR` to a compatible
-PaddleOCR source checkout, and the dark/color `NAME_OCR_*_CONFIG` and
-`NAME_OCR_*_CHECKPOINT` variables in the ignored `.env`. The runtime configs
-contain an absolute `character_dict_path`; regenerate them after moving the
-files. Set up both checkpoints for automatic text reading. Video playback and
-the shape-based Video Review HUD readers work without checkpoints.
+The app downloads the public dark and color OCR bundle from the application
+repository when the models are missing. Set `NAME_OCR_PYTHON` to a separate
+Python with PaddlePaddle and `NAME_OCR_PADDLEOCR` to a compatible PaddleOCR
+source checkout. Use the dark/color config and checkpoint variables in
+`.env.example` for manual overrides. Video playback and the shape-based
+Video Review HUD readers work without checkpoints.
 
 ## What Git does and does not carry
 
@@ -150,10 +147,14 @@ the shape-based Video Review HUD readers work without checkpoints.
   font, Tesseract process or API key; video-review integration tests use OCR.
 - The private `n4t3m/mkworld-tracker-ocr` repository carries the labeled
   name-crop corpus, training/evaluation scripts, experiment log, and portable
-  config templates. Selected `.pdparams` weights are private GitHub release
-  assets (`ocr-v1`), outside Git history. Neither repository carries the game
-  font. Keep model weights, generated runtime configs, and the font out of
-  application commits.
+  config templates. The app repository's `ocr-v1.x.y` releases carry the
+  selected dark and color `.pdparams` weights with portable configs and a
+  character dictionary. Neither repository carries the game font. Keep model
+  weights, generated runtime configs, and the font out of application commits.
+  For schema 1, attach `mkworld-ocr-v1.zip` with `dark.pdparams`,
+  `color.pdparams`, `dark.yml`, `color.yml`, and `characters.txt` at its root.
+  Both configs use `./characters.txt`. Publish OCR tags as stable releases and
+  leave the tracker software release marked as GitHub's latest.
 - Full recordings and the optional game font are external assets. Copy them
   separately if needed; select the font again in Settings on the new machine.
   `.env.example` documents the settings, including `GAME_FONT_PATH`.
