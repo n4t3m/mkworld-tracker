@@ -52,7 +52,7 @@ from mktracker.gemini_client import load_api_key
 from mktracker.gemini_match_results import request_match_results
 from mktracker.gemini_rank import request_race_rank
 from mktracker.gemini_results import request_race_results
-from mktracker.live_score_evidence import LiveScoreEvidence, live_score_evidence
+from mktracker.live_score_evidence import LiveScoreEvidence, live_score_evidence, reconcile_live_race_names
 from mktracker.match_record import (
     FinalStandings,
     MatchRecord,
@@ -1498,6 +1498,7 @@ class GameStateMachine:
         record.final_standings = standings
         if record.completed_at is None:
             record.completed_at = datetime.now().isoformat()
+        record = reconcile_live_race_names(record)
         assert match_dir is not None
         self._save_match_table(match_dir, record)
         self._save_stale_record(match_dir, record)
@@ -2447,7 +2448,7 @@ class GameStateMachine:
             self._build_race_record(i + 1, race)
             for i, race in enumerate(self._races)
         ]
-        return MatchRecord(
+        record = MatchRecord(
             match_id=self._match_dir.name if self._match_dir else "",
             started_at=(self._match_started_at or datetime.now()).isoformat(),
             completed_at=(
@@ -2458,6 +2459,7 @@ class GameStateMachine:
             races=races,
             final_standings=self._build_final_standings(),
         )
+        return reconcile_live_race_names(record) if self._local_final_standings is not None else record
 
     _race_fields_from_gemini = staticmethod(race_fields_from_gemini)
 

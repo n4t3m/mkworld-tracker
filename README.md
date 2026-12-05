@@ -108,6 +108,9 @@ total shows how much of the match is covered. **Score review needed** flags
 incomplete reads or uncertain roster changes. In the race detail, hover over a
 placement to see the original OCR reading and the number of supporting frames.
 The captured final standings remain available as shown by the game.
+After a complete 12-player two-team match, repeated name reads can correct an
+uncertain spelling in the saved race results when the team colors and all
+final player scores agree. The original OCR reading stays in the race detail.
 
 When a complete 12-player set contains one verified 11-player race, the
 results table uses the normal 12-player awards for the 11 finishers and gives

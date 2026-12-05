@@ -10,11 +10,11 @@ import pytest
 
 from mktracker import state_machine as live
 from mktracker.detection.match_results_model import read_final_standings_rows
-from mktracker.live_score_evidence import live_score_evidence
+from mktracker.live_score_evidence import live_score_evidence, reconcile_live_race_names
 from mktracker.match_record import MatchRecord, MatchSettingsRecord, PlayerPlacement, RaceDisconnect, RaceRecord
 from mktracker.player_placements import PLAYER_CORRECTIONS_FILE, PlayerCorrection, save_player_corrections
 from mktracker.results_table import match_table_record
-from mktracker.team_scoring import MK_POINTS_11P, MK_POINTS_12P, local_final_standings
+from mktracker.team_scoring import MK_POINTS_11P, MK_POINTS_12P, local_final_standings, local_race_teams
 
 
 @pytest.fixture
@@ -76,6 +76,59 @@ def test_equal_team_total_does_not_override_conflicting_player_scores(final_evid
     first, second = rows[:2]
     rows[:2] = [(*first[:3], first[3] - 1), (*second[:3], second[3] + 1)]
     assert evidence.identify_final_rows(rows) is None
+
+
+@pytest.fixture
+def completed_race_spellings(final_evidence):
+    record, _, _ = final_evidence
+    first = record.races[0]
+    reads = {3: ("Xernea", []), 4: ("Acin", ["Acing"])}
+    placements = [replace(row, name=reads[row.place][0]) if row.place in reads else row
+                  for row in first.placements]
+    evidence = {rank: data.copy() for rank, data in first.result_evidence.items()}
+    for rank, (name, spellings) in reads.items():
+        evidence[str(rank)].update(status="review", ocr_name=name, spellings=spellings)
+    colors = {int(rank): row["team_color"] for rank, row in evidence.items()}
+    structured = local_race_teams([(row.place, row.name) for row in placements], colors, "Two Teams")
+    _, teams, _ = live.race_fields_from_gemini(structured)
+    last = replace(first, race_number=3, placements=placements, result_evidence=evidence, teams=teams)
+    scores = [(index // 6, index % 6, name, 3 * MK_POINTS_12P[index])
+              for index, name in enumerate(first.players)]
+    return replace(record, settings=replace(record.settings, race_count=3),
+                   races=[first, replace(first, race_number=2), last],
+                   final_standings=local_final_standings(scores, "Two Teams", 12))
+
+
+def test_completed_live_match_corrects_reviewed_spellings_and_preserves_the_evidence(completed_race_spellings):
+    record = completed_race_spellings
+    updated = reconcile_live_race_names(record)
+    last = updated.races[-1]
+
+    assert [row.name for row in last.placements[2:4]] == ["Xerneas", "Acing"]
+    assert [row.name for row in last.teams[0].players[2:4]] == ["Xerneas", "Acing"]
+    assert last.teams[0].points == record.races[-1].teams[0].points
+    assert last.result_evidence["3"]["ocr_name"] == "Xernea"
+    assert last.result_evidence["4"]["spellings"] == ["Acing"]
+    assert last.result_evidence["3"]["session_match"]["verified_by"] == "final_scores"
+    assert updated.final_standings == record.final_standings
+    assert [row.name for row in record.races[-1].placements[2:4]] == ["Xernea", "Acin"]
+    assert reconcile_live_race_names(updated) == updated
+
+
+def test_completed_live_match_keeps_original_spellings_if_player_scores_disagree(completed_race_spellings):
+    record = completed_race_spellings
+    red = record.final_standings.teams[0]
+    red.players[2] = replace(red.players[2], score=red.players[2].score + 1)
+    red.players[3] = replace(red.players[3], score=red.players[3].score - 1)
+    assert reconcile_live_race_names(record) is record
+
+
+def test_completed_live_match_does_not_treat_a_changed_digit_as_a_spelling(completed_race_spellings):
+    record = completed_race_spellings
+    last = record.races[-1]
+    last.placements[5] = replace(last.placements[5], name="NoJ1hnz")
+    last.result_evidence["6"].update(status="review", spellings=["NoJ0hnz"])
+    assert reconcile_live_race_names(record) is record
 
 
 def test_disconnect_table_uses_display_edit_from_an_earlier_board(final_evidence, tmp_path):

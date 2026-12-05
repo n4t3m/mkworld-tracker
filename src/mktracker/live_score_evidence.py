@@ -5,7 +5,7 @@ from dataclasses import dataclass, replace
 from difflib import SequenceMatcher
 import unicodedata
 
-from mktracker.match_record import MatchRecord
+from mktracker.match_record import MatchRecord, RaceRecord
 from mktracker.detection.name_consensus import similar_names
 from mktracker.player_placements import Placement, PlacementRace, PlayerCorrection, _key, live_placement_races
 from mktracker.team_scoring import MK_POINTS_11P, MK_POINTS_12P
@@ -268,3 +268,93 @@ def live_score_evidence(
 
     return LiveScoreEvidence(projected, names, colors, aliases,
                              {player: {game[player], game[player] - carried[player]} for player in names})
+
+
+def reconcile_live_race_names(record: MatchRecord) -> MatchRecord:
+    """Correct uncertain spellings using a complete, score-verified 12-player match."""
+    standings = record.final_standings
+    if (record.settings.teams != "Two Teams" or not standings
+            or not standings.teams or len(standings.teams) != 2):
+        return record
+    final = [(team.color, row) for team in standings.teams for row in team.players]
+    if Counter(color for color, _ in final) != {"red": 6, "blue": 6}:
+        return record
+    players = {_name(row.name): index for index, (_, row) in enumerate(final)}
+    if len(players) != 12 or "" in players or any(row.score is None for _, row in final):
+        return record
+
+    boards = live_placement_races(record)
+    if (not boards or [board.number for board in boards] != list(range(1, record.settings.race_count + 1))
+            or any(race.disconnect for race in record.races)):
+        return record
+    colors_by_race = {board.number: dict(board.team_colors) for board in boards}
+    if any(board.expected != 12 or not board.complete
+           or set(colors_by_race[board.number]) != set(range(1, 13))
+           or Counter(colors_by_race[board.number].values()) != {"red": 6, "blue": 6}
+           for board in boards):
+        return record
+
+    support = Counter(identity for board in boards for identity in {
+        (colors_by_race[board.number][row.rank], _name(row.name)) for row in board.placements
+    })
+    scores = Counter()
+    replacements = {}
+    for race in record.races:
+        options = []
+        colors = colors_by_race[race.race_number]
+        for row in race.placements:
+            key = _name(row.name)
+            color = colors[row.place]
+            evidence = race.result_evidence.get(str(row.place), {})
+            if key in players:
+                candidates = {players[key]} if final[players[key]][0] == color else set()
+            elif evidence.get("status") == "review" and evidence.get("team_color") == color:
+                candidates = _race_spelling_candidates(key, evidence, color, players, final, support)
+            else:
+                candidates = set()
+            options.append(candidates)
+        assignment = _unique_assignment(options)
+        if assignment is None:
+            return record
+        names = {}
+        for index, row in enumerate(race.placements):
+            player = assignment[index]
+            scores[player] += MK_POINTS_12P[row.place - 1]
+            name = final[player][1].name
+            if _name(row.name) != _name(name):
+                names[row.place] = name
+        if names:
+            replacements[race.race_number] = names
+    if dict(scores) != {index: row.score for index, (_, row) in enumerate(final)} or not replacements:
+        return record
+    return replace(record, races=[
+        _apply_race_spellings(race, replacements[race.race_number])
+        if race.race_number in replacements else race for race in record.races
+    ])
+
+
+def _race_spelling_candidates(key, evidence, color, players, final, support) -> set[int]:
+    alternatives = {_name(name) for name in evidence.get("spellings", ())}
+    digits = "".join(char for char in key if char.isdecimal())
+    return {index for target, index in players.items()
+            if final[index][0] == color
+            and support[color, target] >= max(2, 2 * support[color, key])
+            and "".join(char for char in target if char.isdecimal()) == digits
+            and (target in alternatives
+                 or min(len(key), len(target)) >= 5
+                 and SequenceMatcher(None, key, target, autojunk=False).ratio() >= .85)}
+
+
+def _apply_race_spellings(race: RaceRecord, names: dict[int, str]) -> RaceRecord:
+    def renamed(rows):
+        return [replace(row, name=names[row.place]) if row.place in names else row for row in rows]
+
+    evidence = dict(race.result_evidence)
+    for row in race.placements:
+        if row.place in names:
+            key = str(row.place)
+            evidence[key] = {**evidence[key], "ocr_name": evidence[key].get("ocr_name") or row.name,
+                             "session_match": {"name": names[row.place], "verified_by": "final_scores"}}
+    return replace(race, placements=renamed(race.placements), result_evidence=evidence,
+                   teams=[replace(team, players=renamed(team.players)) for team in race.teams]
+                   if race.teams is not None else None)
