@@ -53,15 +53,16 @@ def test_aligned_frame_does_not_retain_another_frames_geometry():
 @pytest.mark.parametrize("filename", ["race-results-colored-12p-vy-tags.jpg",
                                       "race-results-colored-4team-24p.jpg"])
 @pytest.mark.parametrize("padding", [(0, 0, 160, 40), (90, 10, 0, 0), (37, 83, 71, 23)])
-def test_result_grids_still_address_the_callers_screenshot(filename, padding):
+def test_result_grids_still_address_the_callers_screenshot(filename, padding, rank_ocr):
     from mktracker.detection.race_results import RaceResultDetector
     from mktracker.video_analysis import _colored_room_size
 
     frame = cv2.imread(str(FIXTURES / "video_analysis" / filename))
     detector = RaceResultDetector()
-    original = detector.detect(frame, teams=True, model_only=True)
+    reader = rank_ocr(range(1, 13))
+    original = detector.detect(frame, teams=True, model_only=True, rank_only=True, color_model=reader)
     padded = cv2.copyMakeBorder(frame, *padding, cv2.BORDER_CONSTANT)
-    shifted = detector.detect(frame=padded, teams=True, model_only=True)
+    shifted = detector.detect(frame=padded, teams=True, model_only=True, rank_only=True, color_model=reader)
     assert original and shifted
     assert _colored_room_size(shifted) == _colored_room_size(original)
     assert len(original["row_centers"]) >= 4

@@ -7,17 +7,20 @@ from mktracker.capture.live_reader import LiveFrameReader
 
 
 def test_slow_read_and_close_stay_off_caller_thread():
+    caller = threading.get_ident()
     entered = threading.Event()
     release = threading.Event()
     closed = threading.Event()
 
     class Capture:
         def read_frame(self):
+            assert threading.get_ident() != caller
             entered.set()
             assert release.wait(3)
             return np.zeros((2, 2, 3), np.uint8)
 
         def close(self):
+            assert threading.get_ident() != caller
             assert release.is_set()
             closed.set()
 
@@ -26,10 +29,9 @@ def test_slow_read_and_close_stay_off_caller_thread():
     try:
         assert reader.read_frame(capture) is None
         assert entered.wait(1)
-        started = time.perf_counter()
         assert reader.read_frame(capture) is None
         reader.close(capture)
-        assert time.perf_counter() - started < .1
+        assert not closed.is_set()
     finally:
         release.set()
         reader.close(capture)

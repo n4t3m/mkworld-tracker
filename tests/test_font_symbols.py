@@ -31,6 +31,7 @@ def word_image(font_path, text):
     return np.array(image), {"left": 40, "width": right-x, "conf": 75}
 
 
+@pytest.mark.ocr_font
 @pytest.mark.parametrize("visible,ocr,expected", [
     ("ArΣ", "ArZ", "ArΣ"),
     ("ArΣ★Rascal", "ArZ®Rascal", "ArΣ★Rascal"),
@@ -44,6 +45,7 @@ def test_font_restores_only_visually_verified_symbols(game_font, visible, ocr, e
     assert corrected[0]["text"] == expected
 
 
+@pytest.mark.ocr_font
 @pytest.mark.parametrize("visible,ocr", [("ArZ", "ArZ"), ("Parrett", "Parrett"), ("Vy'", "Vy'")])
 def test_font_preserves_correct_ascii_and_does_not_force_specials(game_font, visible, ocr):
     image, word = word_image(game_font, visible)
@@ -51,12 +53,14 @@ def test_font_preserves_correct_ascii_and_does_not_force_specials(game_font, vis
     assert FontSymbolMatcher(game_font).correct_words(image, [word])[0]["text"] == ocr
 
 
+@pytest.mark.ocr_font
 def test_full_font_can_correct_a_visually_proven_ascii_error(game_font):
     image, word = word_image(game_font, "Barrett")
     word["text"] = "Parrett"
     assert FontSymbolMatcher(game_font).correct_words(image, [word])[0]["text"] == "Barrett"
 
 
+@pytest.mark.ocr_font
 @pytest.mark.parametrize("text", ["AéA", "AγA", "AЖA", "AあA", "AカA", "A★A", "A→A", "A\ue068A"])
 def test_unseen_tags_and_icons_without_tesseract(game_font, text):
     matcher = _load_matcher(game_font, Path(game_font).stat().st_mtime_ns)
@@ -65,6 +69,7 @@ def test_unseen_tags_and_icons_without_tesseract(game_font, text):
     assert corrected and matcher.canonical(corrected[0]["text"]) == matcher.canonical(text)
 
 
+@pytest.mark.ocr_font
 def test_visual_families_preserve_spelling_and_distinct_symbols(game_font):
     matcher = _load_matcher(game_font, Path(game_font).stat().st_mtime_ns)
     assert name_key("Alpha") == name_key("Αlpha") == name_key("Аlpha")
@@ -76,6 +81,7 @@ def test_visual_families_preserve_spelling_and_distinct_symbols(game_font):
     assert matcher.correct_words(image, [word])[0]["text"] == "AAA"
 
 
+@pytest.mark.ocr_font
 @pytest.mark.parametrize("char", ["Ì", "“"])
 def test_small_ambiguous_glyph_preserves_ocr_and_requests_review(game_font, char):
     matcher = _load_matcher(game_font, Path(game_font).stat().st_mtime_ns)
@@ -99,6 +105,8 @@ def test_unresolved_glyph_is_not_confirmed_by_repeating_frames():
     assert consensus.evidence()["1"]["status"] == "review"
 
 
+@pytest.mark.ocr_inference
+@pytest.mark.ocr_font
 def test_real_october_results_recover_sigma_and_star(game_font):
     frame = cv2.imread(str(Path(__file__).parent / "fixtures" / "team_results" / "october-race.jpg"))
     result = read_team_results(frame)
@@ -116,6 +124,7 @@ def test_missing_font_keeps_normal_ocr(monkeypatch, tmp_path):
     assert correct_symbol_words(np.full((60, 100), 255, np.uint8), words) == words
 
 
+@pytest.mark.ocr_font
 def test_font_setting_is_validated_and_can_be_cleared(game_font, tmp_path, monkeypatch):
     monkeypatch.delenv("GAME_FONT_PATH")
     monkeypatch.chdir(tmp_path)

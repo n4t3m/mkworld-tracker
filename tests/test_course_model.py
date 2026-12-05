@@ -80,6 +80,7 @@ def test_race_start_course_card_uses_trained_reader():
     assert read_race_start_card_model(frame, Reader())[0] == "SNES Ghost Valley 2"
 
 
+@pytest.mark.ocr_inference
 @pytest.mark.parametrize("filename,expected", [
     ("race-start-course-card-24p.jpg", "SNES Ghost Valley 2"),
     ("race-start-course-card-koopa-24p.jpg", "SNES Koopa Beach 1"),

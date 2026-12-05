@@ -1,7 +1,6 @@
 """Tests for PlayerReader against debug frame screenshots."""
 from __future__ import annotations
 
-import glob
 import os
 
 import cv2
@@ -34,16 +33,25 @@ EXPECTED_PLAYERS = [
     "Ly Lara",
 ]
 
-PLAYER_FILES = sorted(glob.glob(os.path.join(FIXTURES_DIR, "race_*_players.png")))
+PLAYER_FILES = [
+    os.path.join(FIXTURES_DIR, f"race_{race:02d}_players.png")
+    for race in range(1, 13)
+]
 
 
-@pytest.mark.skipif(not NameModelReader.available(), reason="Optional local model is unavailable")
+def _load_player_frame(path):
+    frame = cv2.imread(path)
+    assert frame is not None, f"Could not load {path}"
+    return frame
+
+
+@pytest.mark.ocr_inference
 def test_trained_model_reads_every_saved_track_roster():
     model = NameModelReader()
     try:
         reader = PlayerReader(model)
         for image_path in PLAYER_FILES:
-            names = [player.name for player in reader.read_players(cv2.imread(image_path), teams=True)]
+            names = [player.name for player in reader.read_players(_load_player_frame(image_path), teams=True)]
             assert len(names) == 12, (image_path, names)
             assert all(_name_matches(name, expected)
                        for name, expected in zip(names, EXPECTED_PLAYERS)), (image_path, names)
@@ -74,10 +82,7 @@ def reader() -> PlayerReader:
     return PlayerReader()
 
 
-@pytest.mark.skipif(
-    not PLAYER_FILES,
-    reason="Debug frames not found; run a live session first",
-)
+@pytest.mark.ocr_inference
 class TestPlayerReader:
     """Verify that all 12 player names are detected from each screenshot."""
 
@@ -87,8 +92,7 @@ class TestPlayerReader:
         ids=[os.path.basename(f).replace("_players.png", "") for f in PLAYER_FILES],
     )
     def test_detects_12_players(self, reader: PlayerReader, image_path: str) -> None:
-        frame = cv2.imread(image_path)
-        assert frame is not None, f"Could not load {image_path}"
+        frame = _load_player_frame(image_path)
 
         players = reader.read_players(frame, teams=True)
         names = [p.name for p in players]
@@ -105,7 +109,7 @@ class TestPlayerReader:
     def test_each_expected_player_found(
         self, reader: PlayerReader, image_path: str
     ) -> None:
-        frame = cv2.imread(image_path)
+        frame = _load_player_frame(image_path)
         players = reader.read_players(frame, teams=True)
         names = [p.name for p in players]
 
@@ -129,7 +133,7 @@ class TestPlayerReader:
     def test_no_empty_names(self, reader: PlayerReader) -> None:
         """No player should have a blank or whitespace-only name."""
         for image_path in PLAYER_FILES:
-            frame = cv2.imread(image_path)
+            frame = _load_player_frame(image_path)
             players = reader.read_players(frame, teams=True)
             for p in players:
                 assert p.name.strip(), (

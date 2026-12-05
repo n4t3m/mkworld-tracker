@@ -45,6 +45,7 @@ def test_colored_12p_race_board_has_fast_results_signal():
     assert RaceResultDetector().has_race_results(frame)
 
 
+@pytest.mark.ocr_inference
 def test_full_table_keeps_names_and_explicit_ranks():
     result = read("race-1.jpg")
     assert result["type"] == "race"
@@ -57,23 +58,27 @@ def test_full_table_keeps_names_and_explicit_ranks():
         assert plain(rows[rank]) == plain(name)
 
 
+@pytest.mark.ocr_inference
 def test_scrolled_results_do_not_restart_ranks_at_one():
     result = read("scrolling-2.jpg")
     assert result["type"] == "race"
     assert [rank for rank, name in result["results"]] == [8, 9, 10, 11, 12]
 
 
+@pytest.mark.ocr_inference
 def test_distant_background_stripe_cannot_become_a_result_row():
     result = read("distant-background.jpg")
     assert result["type"] == "race"
     assert [rank for rank, name in result["results"]] == [8, 9, 10, 11, 12]
 
 
+@pytest.mark.ocr_inference
 def test_overall_standings_are_not_race_placements():
     result = read("overall-1.jpg")
     assert result["type"] == "overall"
 
 
+@pytest.mark.ocr_inference
 def test_second_recording_handles_new_names_and_digits():
     result = read("october-race.jpg")
     rows = dict(result["results"])
@@ -174,12 +179,14 @@ def test_clear_preview_support_breaks_a_close_spelling_tie():
     assert consensus.evidence()["1"]["preview_checked"]
 
 
+@pytest.mark.ocr_inference
 def test_background_below_table_does_not_create_thirteenth_place():
     result = read("background-row.jpg")
     assert result is not None
     assert all(rank <= 12 for rank, name in result["results"])
 
 
+@pytest.mark.ocr_inference
 def test_dark_24_player_result_grid_reads_scrolled_lower_half():
     frame = cv2.imread(str(Path(__file__).parent / "fixtures" / "video_analysis" /
                            "race-results-dark-24p-bottom.jpg"))
@@ -191,6 +198,7 @@ def test_dark_24_player_result_grid_reads_scrolled_lower_half():
     assert names[24] == "BIKZO"
 
 
+@pytest.mark.ocr_inference
 def test_dark_24_player_grid_keeps_rows_with_missed_plus_labels():
     frame = cv2.imread(str(Path(__file__).parent / "fixtures" / "video_analysis" /
                            "race-results-dark-24p-highlight.png"))
@@ -199,6 +207,7 @@ def test_dark_24_player_grid_keeps_rows_with_missed_plus_labels():
     assert 23 in dict(result["results"])
 
 
+@pytest.mark.ocr_inference
 def test_dark_24_player_highlighted_rank_is_read():
     frame = cv2.imread(str(Path(__file__).parent / "fixtures" / "video_analysis" /
                            "race-results-dark-24p-highlighted-rank.jpg"))
@@ -229,6 +238,7 @@ def test_dark_highlighted_rank_does_not_add_an_unreadable_name(
     assert result["results"] == placements
 
 
+@pytest.mark.ocr_inference
 def test_dark_grid_corrects_misread_highlighted_digit():
     frame = cv2.imread(str(Path(__file__).parent / "fixtures" / "video_analysis" /
                            "race-results-dark-24p-highlighted-rank2.jpg"))
@@ -237,6 +247,7 @@ def test_dark_grid_corrects_misread_highlighted_digit():
     assert result["highlighted_rank_source"] == "grid"
 
 
+@pytest.mark.ocr_inference
 def test_pinned_highlight_keeps_confident_rank_when_grid_scrolls():
     frame = cv2.imread(str(Path(__file__).parent / "fixtures" / "video_analysis" /
                            "race-results-dark-24p-pinned-highlight.jpg"))
@@ -245,6 +256,7 @@ def test_pinned_highlight_keeps_confident_rank_when_grid_scrolls():
     assert result["highlighted_rank_source"] == "ocr_confident"
 
 
+@pytest.mark.ocr_inference
 def test_dark_partial_table_keeps_legacy_tail_read():
     frame = cv2.imread(str(Path(__file__).parent / "fixtures" / "video_analysis" /
                            "race-results-dark-24p-partial.jpg"))
@@ -252,6 +264,7 @@ def test_dark_partial_table_keeps_legacy_tail_read():
     assert dict(result["results"])[24] == "nerune"
 
 
+@pytest.mark.ocr_inference
 def test_dark_icon_overlap_keeps_short_name():
     frame = cv2.imread(str(Path(__file__).parent / "fixtures" / "video_analysis" /
                            "race-results-dark-24p-icon.jpg"))
@@ -259,6 +272,8 @@ def test_dark_icon_overlap_keeps_short_name():
     assert 19 in dict(result["results"])
 
 
+@pytest.mark.ocr_inference
+@pytest.mark.ocr_font
 def test_dark_short_name_recovers_from_compression_edge():
     from mktracker.detection.font_symbols import configured_font_path
     if not Path(configured_font_path()).is_file():
@@ -269,6 +284,7 @@ def test_dark_short_name_recovers_from_compression_edge():
     assert dict(result["results"])[3] == "K4I"
 
 
+@pytest.mark.ocr_inference
 def test_preview_reader_ignores_obscuring_voice_chat_labels():
     from mktracker.detection.preview_roster import read_preview_names
     from mktracker.detection.name_model import NameModelReader

@@ -27,7 +27,7 @@ def test_settings_model_path_parses_six_values():
     assert MatchSettingsDetector(Reader()).detect(frame) == _EXPECTED
 
 
-@pytest.mark.skipif(not NameModelReader.available(), reason="Optional local model is unavailable")
+@pytest.mark.ocr_inference
 @pytest.mark.parametrize("filename", ["12p-first-frame.jpg", "12p-capture-leading-digit.png"])
 @pytest.mark.parametrize("variant", ["original", "720p", "side_padding", "top_padding", "recompressed"])
 def test_local_model_reads_real_settings_card(filename, variant):

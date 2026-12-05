@@ -1,7 +1,7 @@
 import hashlib
 from io import BytesIO
 import json
-import os
+from urllib.error import URLError
 from zipfile import ZipFile
 
 import pytest
@@ -116,8 +116,8 @@ def test_manual_checkpoint_pairs_take_precedence(tmp_path, monkeypatch):
     assert name_model._checkpoint_paths(True) == (installed / "color.yml", installed / "color.pdparams")
 
 
-def test_startup_installs_and_attaches_ocr_to_the_existing_live_state(tmp_path, monkeypatch):
-    os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+@pytest.mark.parametrize("offline_on_launch", [False, True], ids=["first-launch", "retry"])
+def test_startup_installs_and_attaches_ocr_to_the_existing_live_state(tmp_path, monkeypatch, offline_on_launch):
     from PySide6.QtCore import QEventLoop, QTimer
     from PySide6.QtWidgets import QApplication
     from mktracker.detection import name_model
@@ -134,17 +134,41 @@ def test_startup_installs_and_attaches_ocr_to_the_existing_live_state(tmp_path, 
     monkeypatch.setattr(name_model, "_setting", lambda key: settings.get(key, ""))
     content = _archive()
     requests = _github(monkeypatch, [{"tag_name": "ocr-v1.0.0", "assets": [_asset(content)]}], content)
+    download = ocr_bundle.urlopen
+
+    def offline(*_args, **_kwargs):
+        raise URLError("Simulated offline launch")
+
+    if offline_on_launch:
+        monkeypatch.setattr(ocr_bundle, "urlopen", offline)
 
     window = main_window.MainWindow(auto_install_ocr=True)
+
+    def wait_for_install():
+        thread = window._ocr_install_thread
+        assert thread is not None
+        loop = QEventLoop()
+        timeout = QTimer()
+        timeout.setSingleShot(True)
+        timeout.timeout.connect(loop.quit)
+        thread.finished.connect(loop.quit)
+        timeout.start(5000)
+        loop.exec()
+        timeout.stop()
+        assert window._ocr_install_thread is None
+
     try:
         state = window._state_machine
         preview = state._preview_roster
         assert state._name_model is None
-        loop = QEventLoop()
-        window._ocr_install_thread.finished.connect(loop.quit)
-        QTimer.singleShot(5000, loop.quit)
-        loop.exec()
-        assert window._ocr_install_thread is None
+        wait_for_install()
+        if offline_on_launch:
+            assert ocr_bundle.installed_bundle() is None
+            assert window._ocr_setup_btn.isEnabled()
+            assert window._ocr_setup_btn.text() == "Retry OCR Download"
+            monkeypatch.setattr(ocr_bundle, "urlopen", download)
+            window._ocr_setup_btn.click()
+            wait_for_install()
         window._live_runner.command(lambda: None).result(timeout=5)
         assert state._name_model is not None
         assert state._color_name_model is not None

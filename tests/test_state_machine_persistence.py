@@ -167,17 +167,10 @@ class TestBuildMatchRecord:
     def test_started_at_is_iso_string(self, tmp_path: Path):
         sm = GameStateMachine()
         _start_match(sm, tmp_path / "match")
+        started_at = datetime(2026, 4, 6, 12, 15, 30, 123456)
+        sm._match_started_at = started_at
         rec = sm._build_match_record()
-        # Should round-trip via fromisoformat without raising.
-        datetime.fromisoformat(rec.started_at)
-
-    def test_no_settings_returns_none_safely(self):
-        sm = GameStateMachine()
-        sm._match_settings = None
-        # _save_match_record should be a no-op rather than crashing.
-        sm._save_match_record()  # no exception
-        # _build_match_record itself asserts settings are present, so we
-        # don't call it directly here — the public guarantee is via _save_*.
+        assert datetime.fromisoformat(rec.started_at) == started_at
 
     def test_races_from_ocr_path(self, tmp_path: Path):
         sm = GameStateMachine()
@@ -319,16 +312,18 @@ class TestSaveMatchRecord:
         assert (tmp_path / "match" / "match.json").exists()
         assert list((tmp_path / "match").glob("*.tmp")) == []
 
-    def test_save_noop_without_match_dir(self):
+    def test_save_noop_without_match_dir(self, tmp_path: Path, monkeypatch):
         sm = GameStateMachine()
-        sm._match_settings = _settings()
+        _start_match(sm, tmp_path / "match")
         sm._match_dir = None
-        # Should not raise.
+        saves = []
+        monkeypatch.setattr(MatchRecord, "save", lambda _record, path: saves.append(path))
         sm._save_match_record()
+        assert saves == []
 
     def test_save_noop_without_settings(self, tmp_path: Path):
         sm = GameStateMachine()
-        sm._match_dir = tmp_path
+        _start_match(sm, tmp_path)
         sm._match_settings = None
         sm._save_match_record()
         assert not (tmp_path / "match.json").exists()
@@ -601,10 +596,16 @@ class TestStaleCallbacks:
 
     def test_stale_rank_with_none_match_dir_drops_silently(self, tmp_path: Path):
         sm = GameStateMachine()
-        _start_match(sm, tmp_path / "match")
-        cb = sm._make_rank_callback(0, 999, None)
-        # Should not raise; should drop the result.
+        match = tmp_path / "match"
+        _start_match(sm, match)
+        sm._races = [RaceInfo(track_name="Acorn Heights", players=("Alice",), race_rank=2)]
+        sm._save_match_record()
+        record = match / "match.json"
+        saved = record.read_bytes()
+        cb = sm._make_rank_callback(0, sm._match_seq - 1, None)
         cb(5)
+        assert sm._races[0].race_rank == 2
+        assert record.read_bytes() == saved
 
     def test_stale_results_with_out_of_range_index(
         self, tmp_path: Path, caplog,

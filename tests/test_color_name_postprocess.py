@@ -62,6 +62,7 @@ def test_real_green_kt_tag_gap_survives_merged_letters():
     ]
 
 
+@pytest.mark.ocr_inference
 def test_scrolling_four_team_grid_keeps_correlated_direct_rank_reads():
     from mktracker.detection.race_results import RaceResultDetector
 
@@ -93,14 +94,15 @@ def test_real_green_bdd_tag_gap_ignores_bottom_border():
     ]
 
 
-def test_repeated_raised_vy_tag_survives_tiny_glyph_font_disagreement():
+def test_repeated_raised_vy_tag_is_recovered_from_visible_rows(rank_ocr):
     from mktracker.detection.race_results import RaceResultDetector
 
     # Full local 12p result page at 2:56.5. The same raised ² is visible on
-    # six blue rows, including ones the font matcher calls another tiny glyph.
+    # six blue rows.
     frame = cv2.imread(str(FIXTURES / "video_analysis" /
                            "race-results-colored-12p-vy-tags.jpg"))
-    grid = RaceResultDetector().detect(frame, teams=True, model_only=True)
+    grid = RaceResultDetector().detect(frame, teams=True, model_only=True, rank_only=True,
+                                       color_model=rank_ocr(range(1, 13)))
     assert grid is not None and list(grid["row_centers"]) == list(range(1, 13))
     x1, x2 = (round(frame.shape[1] * value) for value in grid["name_crop_x"])
     raw = ["Ly Lara", "Vy Axis", "Vy Will", "Vy Barrett", "Ly Raised",
@@ -108,9 +110,7 @@ def test_repeated_raised_vy_tag_survives_tiny_glyph_font_disagreement():
            "Ly Kuri", "Vy Azusa"]
     rows = [(frame[center-24:center+36, x1:x2], raw[rank-1])
             for rank, center in grid["row_centers"].items()]
-    font = configured_font_path()
-    decoder = FontDecoder(font) if font and Path(font).is_file() else None
-    assert correct_colored_board(rows, decoder) == [
+    assert correct_colored_board(rows, None) == [
         "Ly Lara", "Vy² Axis", "Vy² Will", "Vy²Barrett", "Ly Raised",
         "Ly Lipix", "Vy²TCRapha", "Ly Hansry", "Vy² Fishii", "Ly Bert",
         "Ly Kuri", "Vy² Azusa",
@@ -123,12 +123,13 @@ def test_real_yellow_emoticon_keeps_visible_colon():
     assert correct_colored_board(list(zip(crops, raw)), None)[4] == "st awo :3"
 
 
-def test_visible_slash_is_not_a_genuine_capital_i():
+def test_visible_slash_is_not_a_genuine_capital_i(rank_ocr):
     from mktracker.detection.race_results import RaceResultDetector
 
     frame = cv2.imread(str(FIXTURES / "video_analysis" /
                            "race-results-colored-human-streamers-4team-24p.jpg"))
-    grid = RaceResultDetector().detect(frame, teams=True, model_only=True)
+    grid = RaceResultDetector().detect(frame, teams=True, model_only=True, rank_only=True,
+                                       color_model=rank_ocr(range(5, 13)))
     assert grid is not None
     y = grid["row_centers"][7]
     x1, x2 = (round(frame.shape[1] * value) for value in grid["name_crop_x"])
@@ -143,8 +144,10 @@ def test_visible_slash_is_not_a_genuine_capital_i():
         assert _restore_visible_slash(crop, label) == label
 
 
-@pytest.mark.skipif(not configured_font_path(), reason="game font unavailable")
+@pytest.mark.ocr_font
 def test_game_font_restores_visible_music_notes_on_yellow_rows():
+    if not configured_font_path():
+        pytest.skip("Configure the optional game font")
     decoder = FontDecoder(configured_font_path())
     rayzopp = _tagged_color_crops("rayzopp-4team-color-tags.json", "yellow")
     names = ["stJMikuel", "st Zay", "st Wood", "st Bella", "st awo 3", "st Plunky"]
@@ -222,21 +225,28 @@ def test_short_tagged_tail_recovery_uses_visible_october_words():
     def crop(center):
         return frame[center-24:center+36, round(width*.68):round(width*.89)]
 
-    assert _recover_short_tagged_tail(crop(231), "ArΣ pp") == "Ar peep"
-    assert _recover_short_tagged_tail(crop(231), "ArΣ xy") == "ArΣ xy"
-    assert _recover_short_tagged_tail(crop(461), "Vy") == "Vy Will"
+    def peep(crops):
+        return [("peep", .9)] * len(crops)
+
+    def will(crops):
+        return [("Will", .9)] * len(crops)
+
+    assert _recover_short_tagged_tail(crop(231), "ArΣ pp", peep) == "Ar peep"
+    assert _recover_short_tagged_tail(crop(231), "ArΣ xy", peep) == "ArΣ xy"
+    assert _recover_short_tagged_tail(crop(461), "Vy", will) == "Vy Will"
     assert _recover_short_tagged_tail(crop(461), "Vy² Will") == "Vy² Will"
     # Local 12p race 11 at 2526.35s: compression lowers OCR confidence but
     # the model's `wi` and the visible `Will` agree on the same suffix.
     local = cv2.imread(str(FIXTURES / "team_results" / "local-race11-rank06.png"))
-    assert _recover_short_tagged_tail(local, "Vy² wi") == "Vy Will"
+    assert _recover_short_tagged_tail(local, "Vy² wi", will) == "Vy Will"
 
 
-def test_human_four_team_crop_restores_only_the_visible_space():
+def test_human_four_team_crop_restores_only_the_visible_space(rank_ocr):
     from mktracker.detection.race_results import RaceResultDetector
 
     frame = cv2.imread(str(FIXTURES / "video_analysis" / "race-results-colored-human-4team-24p.jpg"))
-    grid = RaceResultDetector().detect(frame, teams=True, model_only=True)
+    grid = RaceResultDetector().detect(frame, teams=True, model_only=True, rank_only=True,
+                                       color_model=rank_ocr(range(1, 13)))
     assert grid is not None and grid["type"] == "race"
     width = frame.shape[1]
     left, right = (round(width*x) for x in grid["name_crop_x"])
@@ -244,16 +254,20 @@ def test_human_four_team_crop_restores_only_the_visible_space():
         center = grid["row_centers"][rank]
         return frame[center-24:center+36, left:right]
 
-    assert _restore_visible_word_gap(crop(1), "MMGMike") == "MMG Mike"
-    assert _restore_visible_word_gap(crop(6), "OneOneTwo") == "OneOneTwo"
-    assert _restore_visible_word_gap(crop(12), "Yoshiller") == "Yoshiller"
+    def spaced(crops):
+        return [("MMG Mike", .9)] * len(crops)
+
+    assert _restore_visible_word_gap(crop(1), "MMGMike", spaced) == "MMG Mike"
+    assert _restore_visible_word_gap(crop(6), "OneOneTwo", spaced) == "OneOneTwo"
+    assert _restore_visible_word_gap(crop(12), "Yoshiller", spaced) == "Yoshiller"
 
 
-def test_repeated_three_letter_team_tag_uses_visible_gap():
+def test_repeated_three_letter_team_tag_uses_visible_gap(rank_ocr):
     from mktracker.detection.race_results import RaceResultDetector
 
     frame = cv2.imread(str(FIXTURES / "video_analysis" / "race-results-colored-human-4team-24p.jpg"))
-    grid = RaceResultDetector().detect(frame, teams=True, model_only=True)
+    grid = RaceResultDetector().detect(frame, teams=True, model_only=True, rank_only=True,
+                                       color_model=rank_ocr(range(1, 13)))
     assert grid is not None
     width = frame.shape[1]
     left, right = (round(width * x) for x in grid["name_crop_x"])
@@ -283,7 +297,7 @@ def test_repeated_lowercase_tag_keeps_space_on_real_war_board():
     ]
 
 
-@pytest.mark.skipif(not NameModelReader.color_available(), reason="local color checkpoint unavailable")
+@pytest.mark.ocr_inference
 def test_local_color_checkpoint_reads_real_war_team_tag_spaces():
     frame = cv2.imread(str(FIXTURES / "video_analysis" /
                            "overall-standings-colored-human-tags-6v6.jpg"))
@@ -304,6 +318,7 @@ def test_local_color_checkpoint_reads_real_war_team_tag_spaces():
     assert names[12] == "Z◆ Toto"
 
 
+@pytest.mark.ocr_font
 def test_real_war_board_keeps_star_and_diamond_tags_distinct():
     font = configured_font_path()
     if not font or not Path(font).is_file():
@@ -321,17 +336,18 @@ def test_real_war_board_keeps_star_and_diamond_tags_distinct():
     ]
 
 
-def test_real_war_race_page_locates_all_twelve_colored_rows():
+def test_real_war_race_page_locates_all_twelve_colored_rows(rank_ocr):
     from mktracker.detection.race_results import RaceResultDetector
 
     frame = cv2.imread(str(FIXTURES / "video_analysis" /
                            "race-results-colored-human-tags-6v6.jpg"))
-    grid = RaceResultDetector().detect(frame, teams=True, model_only=True)
+    grid = RaceResultDetector().detect(frame, teams=True, model_only=True, rank_only=True,
+                                       color_model=rank_ocr(range(1, 13)))
     assert grid is not None and grid["type"] == "race"
     assert list(grid["row_centers"]) == list(range(1, 13))
 
 
-@pytest.mark.skipif(not NameModelReader.color_available(), reason="local color checkpoint unavailable")
+@pytest.mark.ocr_inference
 def test_local_color_checkpoint_reads_real_war_race_page():
     from mktracker.detection.race_results import RaceResultDetector
 
@@ -367,7 +383,7 @@ def test_repeated_four_letter_tag_uses_real_race_row_gaps():
     ]
 
 
-@pytest.mark.skipif(not NameModelReader.color_available(), reason="local color checkpoint unavailable")
+@pytest.mark.ocr_inference
 def test_local_color_checkpoint_reads_independent_gyro_war_tags_and_spaces():
     from mktracker.detection.race_results import RaceResultDetector
 
@@ -405,6 +421,7 @@ def test_short_lowercase_tag_glyph_is_not_mistaken_for_a_raised_marker():
     assert _prefix_evidence(image, None) is None
 
 
+@pytest.mark.ocr_font
 def test_game_font_recovers_fourth_team_tag_symbol_on_blue_rows():
     font = configured_font_path()
     if not font or not Path(font).is_file():
@@ -428,7 +445,7 @@ def test_game_font_recovers_fourth_team_tag_symbol_on_blue_rows():
         assert correct_colored_board(rows, decoder) == [expected for _, _, expected in group]
 
 
-@pytest.mark.skipif(not NameModelReader.color_available(), reason="local color checkpoint unavailable")
+@pytest.mark.ocr_inference
 def test_local_color_checkpoint_reads_four_team_race_names_and_spaces():
     frame = cv2.imread(str(FIXTURES / "video_analysis" / "race-results-colored-4team-24p.jpg"))
     from mktracker.detection.race_results import RaceResultDetector
@@ -448,7 +465,7 @@ def test_local_color_checkpoint_reads_four_team_race_names_and_spaces():
     ), 1))
 
 
-@pytest.mark.skipif(not NameModelReader.color_available(), reason="local color checkpoint unavailable")
+@pytest.mark.ocr_inference
 def test_local_color_checkpoint_reads_independent_october_tags_and_spaces():
     from mktracker.detection.race_results import RaceResultDetector
 
@@ -467,7 +484,7 @@ def test_local_color_checkpoint_reads_independent_october_tags_and_spaces():
     ), 1))
 
 
-@pytest.mark.skipif(not NameModelReader.color_available(), reason="local color checkpoint unavailable")
+@pytest.mark.ocr_inference
 def test_local_color_checkpoint_restores_human_four_team_name_space():
     from mktracker.detection.race_results import RaceResultDetector
 
@@ -485,7 +502,7 @@ def test_local_color_checkpoint_restores_human_four_team_name_space():
     assert names[7] == "Maple"
 
 
-@pytest.mark.skipif(not NameModelReader.color_available(), reason="local color checkpoint unavailable")
+@pytest.mark.ocr_inference
 def test_local_color_checkpoint_reads_independent_streamer_four_team_rows():
     from mktracker.detection.race_results import RaceResultDetector
 
@@ -508,7 +525,7 @@ def test_local_color_checkpoint_reads_independent_streamer_four_team_rows():
     }
 
 
-@pytest.mark.skipif(not NameModelReader.color_available(), reason="local color checkpoint unavailable")
+@pytest.mark.ocr_inference
 def test_local_color_checkpoint_reads_independent_yellow_green_tags():
     # Direct crop diagnostic on a held-out four-team overall page. The app's
     # model path currently reads per-race pages, not this overall page.
@@ -530,7 +547,7 @@ def test_local_color_checkpoint_reads_independent_yellow_green_tags():
         reader.close()
 
 
-@pytest.mark.skipif(not NameModelReader.color_available(), reason="local color checkpoint unavailable")
+@pytest.mark.ocr_inference
 def test_local_color_checkpoint_keeps_independent_green_bdd_tag_gaps():
     directory = FIXTURES / "video_analysis"
     fixture = json.loads((directory / "mankalor-4team-color-tags.json").read_text())

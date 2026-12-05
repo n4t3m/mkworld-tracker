@@ -68,6 +68,7 @@ def detector():
         color.close()
 
 
+@pytest.mark.ocr_inference
 @pytest.mark.parametrize("filename,teams,count,minimum,first_name,first_score", [
     ("match-standings-no-teams-8p-silver.png", "No Teams", 8, 8, "Cecil", 26),
     ("20260329_162559.png", "No Teams", 24, 22, "Baby Daisy", 45),
@@ -89,12 +90,14 @@ def test_model_final_standings(detector, filename, teams, count, minimum,
     assert result["results"][0] == (first_name, first_score)
 
 
+@pytest.mark.ocr_inference
 def test_model_rejects_loading_screen(detector):
     frame = cv2.imread(str(_FIXTURES / "fourteams_banner_green_win_loading.png"))
     assert frame is not None
     assert detector.detect(frame, teams="Four Teams", player_count=24) is None
 
 
+@pytest.mark.ocr_inference
 @pytest.mark.parametrize("filename,teams,name,score,totals", [
     ("threeteams_banner_yellow_win.png", "Three Teams", "Swoop", 19,
      [134, 138, 160]),
@@ -115,6 +118,7 @@ def test_model_recovers_low_contrast_final_names(detector, filename, teams,
     assert [team.points for team in standings.teams] == totals
 
 
+@pytest.mark.ocr_inference
 def test_model_rejects_team_score_that_disagrees_with_header(detector):
     from mktracker.detection.match_results_model import read_final_standings_rows
 
@@ -133,6 +137,7 @@ def test_model_rejects_team_score_that_disagrees_with_header(detector):
     ) == []
 
 
+@pytest.mark.ocr_inference
 def test_model_recovers_punctuated_score_from_tighter_crop(detector):
     frame = cv2.imread(str(_FIXTURES / "20260329_162559.png"))
     result = detector.detect(frame, teams="No Teams", player_count=24,
@@ -142,6 +147,7 @@ def test_model_recovers_punctuated_score_from_tighter_crop(detector):
     assert (0, 3, "Baby Peach", 27) in result["model_rows"]
 
 
+@pytest.mark.ocr_inference
 def test_model_reads_vod_final_scores(detector):
     frame = cv2.imread(str(_FIXTURES / "12p-vod-final.jpg"))
     assert frame is not None
@@ -180,6 +186,7 @@ def test_model_reads_vod_final_scores(detector):
     assert (1, 2, "rq", 69) in result_24p["model_rows"]
 
 
+@pytest.mark.ocr_inference
 def test_model_reads_complete_two_team_24p_card(detector):
     frame = cv2.imread(str(_FIXTURES / "20260329_174714.png"))
     result = detector.detect(frame, teams="Two Teams", player_count=24,
@@ -197,6 +204,7 @@ def test_model_reads_complete_two_team_24p_card(detector):
     assert any(player.name == "Baby Mario" for player in saved.players)
 
 
+@pytest.mark.ocr_inference
 def test_model_rejects_final_card_when_room_size_does_not_match(detector):
     """A 24-player card must not yield a partial 12-player final."""
     frame = cv2.imread(str(_FIXTURES / "20260329_174714.png"))
@@ -214,6 +222,7 @@ def test_model_team_totals_accept_four_digits():
     assert totals == [1051, 677]
 
 
+@pytest.mark.ocr_inference
 def test_saved_final_card_uses_model_when_roster_verifies_every_name():
     if not NameModelReader.color_available():
         pytest.skip("No local colored checkpoint configured")
@@ -232,6 +241,7 @@ def test_saved_final_card_uses_model_when_roster_verifies_every_name():
     ]
 
 
+@pytest.mark.ocr_inference
 def test_saved_no_team_card_rejects_names_covered_by_chat_overlay():
     if not NameModelReader.available():
         pytest.skip("No local dark checkpoint configured")

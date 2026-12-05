@@ -19,6 +19,7 @@ ROSTER = [
 ]
 
 
+@pytest.mark.ocr_inference
 def test_saved_twelve_player_team_board_uses_model_and_roster():
     if not NameModelReader.color_available():
         pytest.skip("No local colored checkpoint configured")
@@ -34,6 +35,7 @@ def test_saved_twelve_player_team_board_uses_model_and_roster():
                for team in structured["teams"] for player in team["players"])
 
 
+@pytest.mark.ocr_inference
 def test_saved_race_requires_repeated_frames():
     if not NameModelReader.color_available():
         pytest.skip("No local colored checkpoint configured")

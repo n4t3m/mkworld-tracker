@@ -55,6 +55,7 @@ def test_library_distinguishes_missing_rows_teams_and_unresolved_identity():
     assert recording_quality(timeline, fixed).races[0].unresolved_ranks == ()
 
 
+@pytest.mark.ocr_inference
 def test_final_card_reader_extracts_team_scores_from_a_real_game_board():
     path = Path(__file__).parent / "fixtures" / "match_results" / "12p-vod-final.jpg"
     frame = _at_analysis_size(cv2.imread(str(path)))
@@ -65,6 +66,7 @@ def test_final_card_reader_extracts_team_scores_from_a_real_game_board():
     assert read_final_team_totals(blank, teams="Two Teams", room_size=12) == ({}, "")
 
 
+@pytest.mark.ocr_inference
 def test_last_team_score_can_be_read_before_the_congratulations_card():
     path = Path(__file__).parent / "fixtures" / "match_results" / "team-score-panel-before-closing.jpg"
     frame = _at_analysis_size(cv2.imread(str(path)))

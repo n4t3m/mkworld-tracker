@@ -119,6 +119,7 @@ def test_score_scan_rejects_duplicate_and_tied_reads_and_preserves_saved_edits(t
     monkeypatch.setattr(video_roster_scores, "_sample_window", sample)
     monkeypatch.setattr(video_roster_scores, "_at_analysis_size", lambda frame: frame)
     monkeypatch.setattr(video_roster_scores, "_score_rows", lambda frame, _ranks: {12: int(frame[0]) % 10 + 10})
+    monkeypatch.setattr(video_roster_scores.NameModelReader, "color_available", lambda: True)
     assert video_roster_scores.needs_roster_score_scan(timeline)
     assert video_roster_scores.scan_roster_scores(timeline)
     assert not video_roster_scores.needs_roster_score_scan(timeline)

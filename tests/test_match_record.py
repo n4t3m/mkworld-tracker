@@ -358,22 +358,32 @@ def test_save_atomic_no_tmp_left_behind(tmp_path: Path):
 
 def test_overlapping_saves_use_separate_temporary_files(tmp_path, monkeypatch):
     from concurrent.futures import ThreadPoolExecutor
-    from threading import Barrier
+    from threading import Barrier, Lock
 
     first = _full_record()
     second = _full_record()
     second.completed_at = "2026-04-06T13:00:00"
     replace = Path.replace
     writers = Barrier(2, timeout=5)
+    seen = set()
+    replacements = Lock()
 
     def replace_together(source, target):
-        writers.wait()
-        return replace(source, target)
+        with replacements:
+            first_attempt = source not in seen
+            seen.add(source)
+        if first_attempt:
+            writers.wait()
+        # Both writes have completed their temporary files. Serialize the
+        # real replacement so Windows file sharing can't break the test.
+        with replacements:
+            return replace(source, target)
 
     monkeypatch.setattr(Path, "replace", replace_together)
     with ThreadPoolExecutor(max_workers=2) as executor:
         saves = [executor.submit(record.save, tmp_path) for record in (first, second)]
         assert [save.result() for save in saves] == [tmp_path / MATCH_FILE] * 2
+    assert len(seen) == 2
     assert MatchRecord.load(tmp_path) in (first, second)
     assert list(tmp_path.iterdir()) == [tmp_path / MATCH_FILE]
 

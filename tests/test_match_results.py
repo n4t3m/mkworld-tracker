@@ -13,6 +13,12 @@ _DATA_DIR = os.path.join(os.path.dirname(__file__), "fixtures", "match_results")
 _detector = MatchResultDetector()
 
 
+@pytest.fixture
+def detector_without_expected_ocr(screenshot_ocr):
+    reader = screenshot_ocr(None)
+    return MatchResultDetector(dark_model=reader, color_model=reader)
+
+
 def _load(name: str):
     path = os.path.join(_DATA_DIR, name)
     frame = cv2.imread(path)
@@ -32,6 +38,7 @@ def _load(name: str):
         "20260404_151819.png",      # CONGRATULATIONS!, 8 players, same match as above
     ],
 )
+@pytest.mark.ocr_inference
 def test_detects_no_teams_result_screen(filename):
     frame = _load(filename)
     result = _detector.detect(frame, teams="No Teams", player_count=8)
@@ -52,9 +59,9 @@ def test_detects_no_teams_result_screen(filename):
         "bad_gameplay_naples.png",  # Naples street track — brick wall red + graffiti yellow
     ],
 )
-def test_rejects_gameplay_frame(filename):
+def test_rejects_gameplay_frame(filename, detector_without_expected_ocr):
     frame = _load(filename)
-    result = _detector.detect(frame, teams="No Teams", player_count=8)
+    result = detector_without_expected_ocr.detect(frame, teams="No Teams", player_count=8)
     assert result is None, f"Expected None for gameplay frame {filename}"
 
 
@@ -72,6 +79,7 @@ def test_rejects_gameplay_frame(filename):
         ("20260403_175939.png", 22),  # NICE TRY!, 22 players, score-only right column
     ],
 )
+@pytest.mark.ocr_inference
 def test_detects_no_teams_large_match_standings(filename, player_count):
     frame = _load(filename)
     result = _detector.detect(frame, teams="No Teams", player_count=player_count)
@@ -92,6 +100,7 @@ def test_detects_no_teams_large_match_standings(filename, player_count):
         ("20260329_174922.png", 24),        # CONGRATULATIONS!, two teams (duplicate frame)
     ],
 )
+@pytest.mark.ocr_inference
 def test_detects_two_teams_result_screen(filename, player_count):
     frame = _load(filename)
     result = _detector.detect(frame, teams="Two Teams", player_count=player_count)
@@ -104,10 +113,10 @@ def test_detects_two_teams_result_screen(filename, player_count):
 # Wrong teams mode — two-team screens must not match no-teams path
 # ---------------------------------------------------------------------------
 
-def test_rejects_two_teams_screen_on_no_teams_path():
+def test_rejects_two_teams_screen_on_no_teams_path(detector_without_expected_ocr):
     """A two-team result screen must not fire the no-teams detector."""
     frame = _load("twoteams_result.png")
-    result = _detector.detect(frame, teams="No Teams", player_count=12)
+    result = detector_without_expected_ocr.detect(frame, teams="No Teams", player_count=12)
     assert result is None
 
 
@@ -165,7 +174,7 @@ def test_two_teams_banner_rejects_non_team_screens(filename):
     )
 
 
-def test_rejects_two_teams_midrace_standings():
+def test_rejects_two_teams_midrace_standings(detector_without_expected_ocr):
     """Mid-race overall standings must not be detected as a match banner.
 
     The overall-standings screen during a two-team match shows the red and
@@ -173,7 +182,7 @@ def test_rejects_two_teams_midrace_standings():
     stripe at the top.  The detector must reject it.
     """
     frame = _load("bad_twoteams_midrace_standings.png")
-    result = _detector.detect(frame, teams="Two Teams", player_count=12)
+    result = detector_without_expected_ocr.detect(frame, teams="Two Teams", player_count=12)
     assert result is None
 
 
@@ -245,6 +254,7 @@ def test_multi_team_banner_rejects_non_team_screens(filename, teams):
         ("fourteams_banner_green_win.png", "Four Teams", 24, 18),
     ],
 )
+@pytest.mark.ocr_inference
 def test_detects_multi_team_result_screen(
     filename, teams, player_count, min_results,
 ):
@@ -260,11 +270,11 @@ def test_detects_multi_team_result_screen(
     )
 
 
-def test_rejects_multi_team_loading_frame_in_detect():
+def test_rejects_multi_team_loading_frame_in_detect(detector_without_expected_ocr):
     """The loading frame (banner up, bars not yet rendered) must return
     None from full detect() so the state machine keeps polling."""
     frame = _load("fourteams_banner_green_win_loading.png")
-    result = _detector.detect(
+    result = detector_without_expected_ocr.detect(
         frame, teams="Four Teams", player_count=24,
     )
     assert result is None

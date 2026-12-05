@@ -529,6 +529,32 @@ results. On complete colored team boards, the local path also
 preserves team membership and calculates race and final team totals; partial
 boards keep the existing flat result fallback.
 
+### OCR tests
+
+The default tests use tracked gameplay screenshots and fixed OCR replies. Crop
+checks verify which pixels reach the reader, in what order, and at which input
+width. They cover course banners and countdown cards, room rules, rosters,
+finish ranks, race boards, and final standings, including asymmetric capture
+padding. The default suite uses the same OCR inputs and replies regardless of
+which checkpoints or game font are installed locally.
+
+```bash
+uv run --locked --group test python -m pytest -q
+```
+
+The default suite uses temporary desktop settings, runs Qt offscreen, and
+blocks external HTTP requests. GitHub Actions is configured to run it on
+Windows, macOS, and Linux.
+
+To check recognition accuracy, configure both checkpoints and the PaddleOCR
+runtime, then run the separate inference tests. Font tests also require the
+optional local game font.
+
+```bash
+uv run --locked --group test python -m pytest --run-ocr-inference -m ocr_inference -q -rs
+uv run --locked --group test python -m pytest --run-ocr-inference -m ocr_font -q -rs
+```
+
 ### OCR development probes
 
 Run these from the repository root after installing the dependencies. They are

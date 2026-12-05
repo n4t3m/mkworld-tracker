@@ -23,3 +23,13 @@ packages = ["src/mktracker"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+addopts = "--strict-markers"
+markers = [
+    "ocr_inference: runs trained OCR checkpoints on captured game screens",
+    "ocr_font: uses the optional local game font",
+]
+
+[dependency-groups]
+test = [
+    "pytest>=9.2.0",
+]

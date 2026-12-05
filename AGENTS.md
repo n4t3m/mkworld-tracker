@@ -179,29 +179,33 @@ therefore add up to 984 or 1,728 points respectively. The game can drop a
 disconnected player's points from its final standings. Retain the observed
 awards and use these budgets to check for missing race points.
 
-Install the test runner explicitly; pytest is not an application dependency:
+Use the locked `test` dependency group for pytest.
 
 ```sh
-uv run --with pytest python -m pytest tests/test_hud_laps.py tests/test_hud_coins.py tests/test_hud_position.py tests/test_video_review.py -q
+uv run --locked --group test python -m pytest tests/test_hud_laps.py tests/test_hud_coins.py tests/test_hud_position.py tests/test_video_review.py -q
 ```
 
 For position changes, also run the relevant regressions used for this feature:
 
 ```sh
-uv run --with pytest python -m pytest tests/test_hud_position.py tests/test_video_review.py tests/test_race_results.py tests/test_state_machine_persistence.py -q
+uv run --locked --group test python -m pytest tests/test_hud_position.py tests/test_video_review.py tests/test_race_results.py tests/test_state_machine_persistence.py -q
 ```
 
 The feature baseline was 229 passing tests. Counts are historical evidence,
 not a substitute for running current tests. Qt tests select offscreen mode.
-Run `uv run --with pytest python -m pytest -q -rs` for the full regression suite.
-Pytest collects `tests/` by default. Legacy course screenshots in ignored
-`testdata/trackselected/` run when present and report skips when absent. The
-suite also reports skips for tests that need local OCR checkpoints or the game font.
+Run `uv run --locked --group test python -m pytest -q -rs` for the full regression suite.
+Pytest collects `tests/` by default. The default OCR tests use tracked screenshot
+regions and fixed predictions. Use the `screenshot_ocr` fixture to check crop
+pixels, ordering, and input width before returning a prediction. Tests that
+invoke PaddleOCR use `ocr_inference` and tests that need the game font use
+`ocr_font`. Enable those tests with `--run-ocr-inference`, with `-m` to select
+a marker. Legacy course screenshots in ignored `testdata/trackselected/`
+belong to the opt-in inference suite and report skips when absent.
 
 Run the automatic Live View score recovery regressions from the repository root.
 
 ```sh
-uv run --with pytest python -m pytest -q tests/test_automatic_score_recovery.py tests/test_live_local_pipeline.py tests/test_keyed_model_race_results.py tests/test_state_machine_persistence.py tests/test_team_scoring.py
+uv run --locked --group test python -m pytest -q tests/test_automatic_score_recovery.py tests/test_live_local_pipeline.py tests/test_keyed_model_race_results.py tests/test_state_machine_persistence.py tests/test_team_scoring.py
 ```
 
 The integration tests simulate a scrolling 24-player board, late incomplete
@@ -209,7 +213,8 @@ results, and a three-race bot substitution and rejoin using deterministic OCR
 observations. Real-footage validation still needs a continuous disconnect and
 rejoin sequence with known team totals. Check both capture timings and roster
 changes when suitable 12- and 24-player footage is available.
-For OCR changes, run focused model and video-review tests and consult the
+For OCR changes, run focused crop and video-review tests. Run the opt-in
+inference tests when changing recognition or checkpoint compatibility, and consult the
 private repository's model log for recording-separated evaluations. The
 November 2026 app OCR run had 193 passes and two legacy Tesseract name misses
 (`KT`/`Rte` and `KT viti`/`viti`); the same misses reproduce with the

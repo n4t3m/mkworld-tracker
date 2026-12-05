@@ -1,6 +1,7 @@
 """Model-first finish rank stays local when the HUD supports a reliable read."""
 from pathlib import Path
 import time
+from types import SimpleNamespace
 
 import cv2
 import numpy as np
@@ -16,6 +17,7 @@ from mktracker.state_machine import GameState, GameStateMachine, RaceInfo
 FIXTURES = Path(__file__).parent / "fixtures" / "race_finish"
 
 
+@pytest.mark.ocr_inference
 def test_trained_checkpoint_reads_tracked_finish_hud():
     if not NameModelReader.available():
         pytest.skip("No local dark checkpoint configured")
@@ -88,12 +90,18 @@ def test_live_rank_keeps_gemini_fallback_for_hidden_hud(monkeypatch):
     assert machine._races[0].race_rank == 7
 
 
-def test_live_rank_dispatches_local_read_off_capture_thread(monkeypatch, tmp_path):
+@pytest.mark.parametrize("debug_mode", [False, True])
+def test_live_rank_dispatches_local_read_off_capture_thread(monkeypatch, tmp_path, debug_mode):
     machine = GameStateMachine()
     machine._races = [RaceInfo("Track", ())]
-    machine._state_entered_at = time.monotonic() - 3
-    monkeypatch.setattr(state_machine_module, "_DEBUG_RANK_DIR", tmp_path)
-    monkeypatch.setattr(machine, "_save_race_frame", lambda *_args: None)
+    machine.debug_mode = debug_mode
+    machine._match_dir = tmp_path / "match"
+    machine._match_dir.mkdir()
+    finish_debug = tmp_path / "debug_finish"
+    rank_debug = tmp_path / "debug_rank"
+    monkeypatch.setattr(state_machine_module, "_DEBUG_FINISH_DIR", finish_debug)
+    monkeypatch.setattr(state_machine_module, "_DEBUG_RANK_DIR", rank_debug)
+    monkeypatch.setattr(machine._finish_detector, "is_active", lambda _frame: True)
     jobs = []
 
     class Thread:
@@ -103,9 +111,18 @@ def test_live_rank_dispatches_local_read_off_capture_thread(monkeypatch, tmp_pat
         def start(self):
             pass
 
-    monkeypatch.setattr(state_machine_module.threading, "Thread", Thread)
-    machine._handle_detecting_rank(np.zeros((1080, 1920, 3), dtype=np.uint8))
+    monkeypatch.setattr(state_machine_module, "threading", SimpleNamespace(Thread=Thread))
+    frame = np.zeros((4, 4, 3), dtype=np.uint8)
+    machine._handle_race_ending(frame)
+    machine._state_entered_at = time.monotonic() - 3
+    machine._handle_detecting_rank(frame)
+    machine.close()
     assert len(jobs) == 1
     assert jobs[0]["target"] == machine._read_rank_local_then_fallback
     assert jobs[0]["daemon"] is True
     assert machine.state == GameState.READING_RACE_RESULTS
+    assert sorted(path.name for path in (machine._match_dir / "race_01").glob("*.png")) == [
+        "finish.png", "rank.png",
+    ]
+    assert len(list(finish_debug.glob("*.png"))) == int(debug_mode)
+    assert len(list(rank_debug.glob("*.png"))) == int(debug_mode)

@@ -114,6 +114,7 @@ _NEG_DIR = os.path.join(
 )
 
 
+@pytest.mark.ocr_inference
 def test_trained_reader_reads_no_team_result_rows():
     """The local no-team path should use model ranks and names, including short tags."""
     if not NameModelReader.available():
@@ -146,15 +147,16 @@ def test_trained_reader_reads_no_team_result_rows():
         reader.close()
 
 
+@pytest.mark.ocr_inference
 def test_result_grid_keeps_short_name_slots():
     """A one-letter name can be absent from legacy OCR yet still have a row."""
     for directory, filename, rank in (
         (_DAN_DIR, "frame_09.png", 10),
         (_DDJ_DIR, "frame_12a.png", 11),
     ):
-        frame = cv2.imread(os.path.join(directory, filename))
-        if frame is None:
-            pytest.skip("Result-board fixture not found")
+        path = os.path.join(directory, filename)
+        frame = cv2.imread(path)
+        assert frame is not None, f"Could not load {path}"
         result = RaceResultDetector().detect(frame, teams=True)
         assert result is not None and result["type"] == "race"
         assert rank in result["row_centers"]
@@ -165,8 +167,7 @@ def _load_frames(data_dir, filenames):
     for name in filenames:
         path = os.path.join(data_dir, name)
         img = cv2.imread(path)
-        if img is None:
-            pytest.skip(f"fixture not found: {path}")
+        assert img is not None, f"Could not load {path}"
         loaded.append(img)
     return loaded
 
@@ -221,12 +222,14 @@ def _accumulate(detector: RaceResultDetector, frames):
 # ------------------------------------------------------------------
 
 
+@pytest.mark.ocr_inference
 class TestPBAccumulation:
     """End-to-end accumulation for the PB race (first-place '>€> Spritz')."""
 
     @pytest.fixture(autouse=True, scope="class")
-    def _accumulated(self, detector, pb_frames, request):
-        request.cls.placements = _accumulate(detector, pb_frames)
+    @classmethod
+    def _accumulated(cls, detector, pb_frames):
+        cls.placements = _accumulate(detector, pb_frames)
 
     def test_first_place_detected(self):
         assert 1 in self.placements, "first place must not be missing"
@@ -249,6 +252,7 @@ class TestPBAccumulation:
         )
 
 
+@pytest.mark.ocr_inference
 class TestPBSingleFrame:
     """Sanity checks on individual PB frame detection."""
 
@@ -275,12 +279,14 @@ class TestPBSingleFrame:
 # ------------------------------------------------------------------
 
 
+@pytest.mark.ocr_inference
 class TestDandelionAccumulation:
     """End-to-end accumulation for the Dandelion race (first-place 'KT★')."""
 
     @pytest.fixture(autouse=True, scope="class")
-    def _accumulated(self, detector, dan_frames, request):
-        request.cls.placements = _accumulate(detector, dan_frames)
+    @classmethod
+    def _accumulated(cls, detector, dan_frames):
+        cls.placements = _accumulate(detector, dan_frames)
 
     def test_first_place_detected(self):
         assert 1 in self.placements, "first place must not be missing"
@@ -308,12 +314,14 @@ class TestDandelionAccumulation:
 # ------------------------------------------------------------------
 
 
+@pytest.mark.ocr_inference
 class TestKTBAccumulation:
     """End-to-end accumulation for the KTB race (first-place 'bló TDB')."""
 
     @pytest.fixture(autouse=True, scope="class")
-    def _accumulated(self, detector, ktb_frames, request):
-        request.cls.placements = _accumulate(detector, ktb_frames)
+    @classmethod
+    def _accumulated(cls, detector, ktb_frames):
+        cls.placements = _accumulate(detector, ktb_frames)
 
     def test_first_place_detected(self):
         assert 1 in self.placements, "first place must not be missing"
@@ -341,6 +349,7 @@ class TestKTBAccumulation:
 # ------------------------------------------------------------------
 
 
+@pytest.mark.ocr_inference
 class TestDDJAccumulation:
     """End-to-end accumulation for the DDJ race (first-place 'A★aya').
 
@@ -351,8 +360,9 @@ class TestDDJAccumulation:
     """
 
     @pytest.fixture(autouse=True, scope="class")
-    def _accumulated(self, detector, ddj_frames, request):
-        request.cls.placements = _accumulate(detector, ddj_frames)
+    @classmethod
+    def _accumulated(cls, detector, ddj_frames):
+        cls.placements = _accumulate(detector, ddj_frames)
 
     def test_first_place_detected(self):
         assert 1 in self.placements, "first place must not be missing"
@@ -403,8 +413,7 @@ class TestGameplayRejection:
     def test_gameplay_frame_not_detected_as_results(self, detector, fixture):
         path = os.path.join(_NEG_DIR, fixture)
         img = cv2.imread(path)
-        if img is None:
-            pytest.skip(f"fixture not found: {path}")
+        assert img is not None, f"Could not load {path}"
         assert not detector.has_race_results(img), (
             f"gameplay frame {fixture} incorrectly classified as race results"
         )

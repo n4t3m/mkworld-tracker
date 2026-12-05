@@ -375,6 +375,7 @@ def test_cached_recording_backfills_team_colors_without_rereading_names(tmp_path
     monkeypatch.setattr("mktracker.video_analysis._sample_window",
                         lambda *_args, **_kwargs: enumerate(frames))
     monkeypatch.setattr("mktracker.video_analysis.read_team_grid_for_model", read_grid)
+    monkeypatch.setattr("mktracker.video_analysis.NameModelReader.color_available", lambda: True)
     assert scan_team_layout(timeline)
     saved = VideoTimeline.load(str(source), 10)
     assert reads == [1, 2]

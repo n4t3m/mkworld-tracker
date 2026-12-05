@@ -23,6 +23,7 @@ def _load(path: str):
     return frame
 
 
+@pytest.mark.ocr_inference
 @pytest.mark.parametrize(
     "filename, expected",
     [
@@ -97,6 +98,7 @@ def test_rejects_non_track_select_screens(filename):
 # name. The fixture is a cropped map-only frame with no player panel, so it
 # exercises read_track_name() (canonical-name correctness) directly rather
 # than detect() (which now also requires the panel pre-check).
+@pytest.mark.ocr_inference
 def test_canonical_match_distinguishes_wario_shipyard_from_stadium():
     detector = TrackSelectDetector()
     frame = _load(os.path.join(_FIXTURE_DIR, "wario_shipyard.png"))

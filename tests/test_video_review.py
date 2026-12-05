@@ -620,14 +620,48 @@ def test_review_follows_playback_without_overriding_manual_timeline_use(video, t
         window.close()
 
 
-def test_course_banner_excludes_previous_course_in_free_roam():
+def test_course_banner_excludes_previous_course_in_free_roam(screenshot_ocr):
     from pathlib import Path
-    from mktracker.video_analysis import read_course, has_result_table, has_race_point_differentials
+    from mktracker.video_analysis import read_course
     fixture_dir = Path(__file__).parent / "fixtures" / "video_analysis"
     frame = lambda name: cv2.resize(cv2.imread(str(fixture_dir / name)), (1920, 1080))
-    assert read_course(frame("course-preview.jpg")) == "Dandelion Depths"
-    assert read_course(frame("previous-course.jpg")) is None
-    assert read_course(frame("preset-course.png")) == "SNES Mario Circuit 2"
+    for filename, box, course in (
+        ("course-preview.jpg", (1377, 359, 1644, 397), "Dandelion Depths"),
+        ("preset-course.png", (1363, 357, 1656, 392), "SNES Mario Circuit 2"),
+    ):
+        image = frame(filename)
+        reader = screenshot_ocr(image, (320, [(box, course)]), source_left=48)
+        assert read_course(image, reader) == course
+        reader.assert_finished()
+    free_roam = frame("previous-course.jpg")
+    assert read_course(free_roam, screenshot_ocr(free_roam)) is None
+
+
+def test_video_result_screen_checks_use_corroborated_dark_board_ranks(monkeypatch):
+    from pathlib import Path
+    from mktracker.detection.race_results import RaceResultDetector
+    from mktracker.video_analysis import has_result_table, has_race_point_differentials
+    fixture_dir = Path(__file__).parent / "fixtures" / "video_analysis"
+
+    def frame(name):
+        return cv2.resize(cv2.imread(str(fixture_dir / name)), (1920, 1080))
+
+    first, middle, tail = ("race-results-dark-24p.jpg", "race-results-dark-24p-partial.jpg",
+                           "race-results-dark-24p-tail.jpg")
+    # These three screenshots are already 1080p; alignment may reveal capture
+    # padding. Match the underlying aligned pixels before replaying results.
+    from mktracker.frame_geometry import game_frame
+    boards = [(game_frame(frame(file)), ranks) for file, ranks in (
+        (first, range(1, 14)), (middle, range(14, 25)), (tail, range(22, 25)),
+    )]
+
+    def detect(_detector, image, **options):
+        for board, ranks in boards:
+            if np.array_equal(board, image):
+                return {"type": "race", "results": [(rank, f"Player {rank}") for rank in ranks]}
+        return None
+
+    monkeypatch.setattr(RaceResultDetector, "detect", detect)
     assert has_result_table(frame("overall-standings-colored-12p.jpg"))
     assert has_result_table(frame("race-results-dark-24p.jpg"))
     assert has_result_table(frame("race-results-dark-24p-partial.jpg"))
@@ -639,6 +673,7 @@ def test_course_banner_excludes_previous_course_in_free_roam():
     assert not has_result_table(frame("previous-course.jpg"))
 
 
+@pytest.mark.ocr_inference
 def test_model_result_grid_reads_both_24p_pages():
     from pathlib import Path
     from mktracker.detection.name_model import NameModelReader
@@ -664,6 +699,7 @@ def test_model_result_grid_reads_both_24p_pages():
         assert detector.detect(frame, teams=True, model_only=True, rank_only=True) is None
 
 
+@pytest.mark.ocr_inference
 def test_model_result_grid_reads_colored_12p():
     from pathlib import Path
     from mktracker.detection.name_model import NameModelReader
@@ -685,6 +721,7 @@ def test_model_result_grid_reads_colored_12p():
     assert _colored_room_size(result) == 12
 
 
+@pytest.mark.ocr_inference
 def test_dark_scroll_gap_recovers_tail_seen_between_half_second_samples():
     from collections import deque
     from pathlib import Path
@@ -734,7 +771,7 @@ def test_model_rank_reader_corroborates_result_grids():
         assert list(result["row_centers"]) == list(range(1, len(result["row_centers"]) + 1))
 
 
-def test_three_team_dark_24p_result_uses_right_score_column():
+def test_three_team_dark_24p_result_uses_right_score_column(rank_ocr, monkeypatch):
     from pathlib import Path
     from mktracker.detection.race_results import RaceResultDetector
     from mktracker.video_analysis import has_race_point_differentials, has_result_table
@@ -743,15 +780,18 @@ def test_three_team_dark_24p_result_uses_right_score_column():
     # differ from the bundled 77px dark-result fixtures.
     fixture = Path(__file__).parent / "fixtures" / "video_analysis" / "race-results-dark-3team-24p.jpg"
     frame = cv2.imread(str(fixture))
-    result = RaceResultDetector().detect(frame, teams=True, model_only=True)
+    reader = rank_ocr((1, None, 3, 4, 5, 6, 7, 8, 9, 10, None, None, 20, 20))
+    result = RaceResultDetector().detect(frame, teams=True, model_only=True, rank_only=True,
+                                         dark_model=reader)
     assert result is not None and result["type"] == "race"
     assert list(result["row_centers"]) == [*range(1, 13), 20]
     assert result["highlighted_rank"] == 20
+    monkeypatch.setattr(RaceResultDetector, "detect", lambda *_args, **_kwargs: result)
     assert has_result_table(frame)
     assert has_race_point_differentials(frame)
 
 
-def test_four_team_colored_24p_result_keeps_yellow_and_green_rows():
+def test_four_team_colored_24p_result_keeps_yellow_and_green_rows(rank_ocr):
     from pathlib import Path
     from mktracker.detection.race_results import RaceResultDetector
     from mktracker.video_analysis import _colored_room_size, has_race_point_differentials, has_result_table
@@ -761,7 +801,8 @@ def test_four_team_colored_24p_result_keeps_yellow_and_green_rows():
     # room size: capture offsets also move 12-player tables horizontally.
     fixture = Path(__file__).parent / "fixtures" / "video_analysis" / "race-results-colored-4team-24p.jpg"
     frame = cv2.imread(str(fixture))
-    result = RaceResultDetector().detect(frame, teams=True, model_only=True)
+    result = RaceResultDetector().detect(frame, teams=True, model_only=True, rank_only=True,
+                                         color_model=rank_ocr(range(1, 13)))
     assert result is not None and result["type"] == "race"
     assert list(result["row_centers"]) == list(range(1, 13))
     assert result["name_crop_x"][0] < .66
@@ -771,7 +812,7 @@ def test_four_team_colored_24p_result_keeps_yellow_and_green_rows():
     assert has_race_point_differentials(frame)
 
 
-def test_cached_quarter_frame_fills_one_scrolling_24p_rank():
+def test_cached_quarter_frame_fills_one_scrolling_24p_rank(rank_ocr):
     from collections import deque
     from pathlib import Path
     from mktracker.detection.name_consensus import PlacementConsensus
@@ -784,14 +825,14 @@ def test_cached_quarter_frame_fills_one_scrolling_24p_rank():
     votes.add({"type": "race", "results": [(rank, f"Name{rank}")
                                           for rank in range(1, 25) if rank != 15]})
 
-    class Reader:
+    class Reader(rank_ocr):
         calls = 0
         def read(self, frame, grid):
             self.calls += 1
             return {"type": "race", "results": [(15, "Monty Mole")],
                     "confidences": {15: 90}}
 
-    reader = Reader()
+    reader = Reader((75, 16, 7, 18, 19, 20, 21, 22, 23, 244))
     buffer = deque([(1, frame)], maxlen=8)
     assert _fill_colored_scroll_gaps(votes, buffer, RaceResultDetector(), reader)
     assert dict(votes.placements())[15] == "Monty Mole"
@@ -819,7 +860,7 @@ def test_interleaved_sample_fills_a_twelve_player_name_gap():
     assert len(votes.placements()) == 12
 
 
-def test_dark_quarter_frame_recovers_tail_before_recording_cuts_away():
+def test_dark_quarter_frame_recovers_tail_before_recording_cuts_away(rank_ocr):
     from collections import deque
     from pathlib import Path
     from mktracker.detection.name_consensus import PlacementConsensus
@@ -834,14 +875,14 @@ def test_dark_quarter_frame_recovers_tail_before_recording_cuts_away():
     votes.add({"type": "race", "results": [(rank, f"Name{rank}")
                                           for rank in range(1, 23)]})
 
-    class Reader:
+    class Reader(rank_ocr):
         calls = 0
         def read(self, frame, grid):
             self.calls += 1
             return {"type": "race", "results": [(23, "SKaR"), (24, "luce")],
                     "confidences": {23: 95, 24: 95}}
 
-    reader = Reader()
+    reader = Reader((*range(14, 25), None, None, None))
     examined = set()
     buffer = deque([(1, frame)], maxlen=8)
     assert _fill_dark_scroll_gaps(votes, buffer, examined, RaceResultDetector(), reader)
