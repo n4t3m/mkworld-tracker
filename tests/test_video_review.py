@@ -176,13 +176,14 @@ def test_live_detection_uses_elapsed_time_when_few_frames_arrive(video, tmp_path
         window.close()
 
 
-def test_playback_follows_elapsed_time_after_render_stall(video, tmp_path, monkeypatch, wait_for_review_frame):
+def test_playback_follows_elapsed_time_after_render_stall(
+    video, tmp_path, monkeypatch, review_clock, wait_for_review_frame,
+):
     monkeypatch.chdir(tmp_path)
     monkeypatch.setattr(MainWindow, "_start_video_analysis", lambda self: None)
     app = QApplication.instance() or QApplication([])
     window = MainWindow(initial_video=str(video))
-    now = [100.0]
-    monkeypatch.setattr("mktracker.ui.main_window.time.monotonic", lambda: now[0])
+    now = review_clock
     try:
         window._toggle_playback()
         # Simulate a blocked/slow UI: only one render callback in 1.8 seconds.
@@ -204,7 +205,7 @@ def test_playback_follows_elapsed_time_after_render_stall(video, tmp_path, monke
         window.close()
 
 
-def test_pending_hud_cannot_overwrite_a_seek_or_mode_change(video, tmp_path, monkeypatch):
+def test_pending_hud_cannot_overwrite_a_seek_or_mode_change(video, tmp_path, monkeypatch, review_clock):
     import threading
     from concurrent.futures import ThreadPoolExecutor
     from mktracker.review_playback import ReviewPlaybackRunner
@@ -214,8 +215,7 @@ def test_pending_hud_cannot_overwrite_a_seek_or_mode_change(video, tmp_path, mon
     app = QApplication.instance() or QApplication([])
     window = MainWindow(initial_video=str(video))
     window._timer.stop()
-    now = [100.]
-    monkeypatch.setattr("mktracker.ui.main_window.time.monotonic", lambda: now[0])
+    now = review_clock
     entered = threading.Event()
     release = threading.Event()
 
@@ -259,7 +259,7 @@ def test_pending_hud_cannot_overwrite_a_seek_or_mode_change(video, tmp_path, mon
         window.close()
 
 
-def test_failed_background_hud_stops_playback_and_allows_retry(video, tmp_path, monkeypatch):
+def test_failed_background_hud_stops_playback_and_allows_retry(video, tmp_path, monkeypatch, review_clock):
     from concurrent.futures import ThreadPoolExecutor
     from mktracker.review_playback import ReviewPlaybackRunner
 
@@ -268,8 +268,7 @@ def test_failed_background_hud_stops_playback_and_allows_retry(video, tmp_path, 
     app = QApplication.instance() or QApplication([])
     window = MainWindow(initial_video=str(video))
     window._timer.stop()
-    now = [100.]
-    monkeypatch.setattr("mktracker.ui.main_window.time.monotonic", lambda: now[0])
+    now = review_clock
 
     def failed_read(frame):
         raise RuntimeError("injected HUD process failure")
@@ -554,7 +553,9 @@ def test_timeline_groups_races_laps_and_hits_without_item_entries(video, tmp_pat
         window.close()
 
 
-def test_review_follows_playback_without_overriding_manual_timeline_use(video, tmp_path, monkeypatch, wait_for_review_frame):
+def test_review_follows_playback_without_overriding_manual_timeline_use(
+    video, tmp_path, monkeypatch, review_clock, wait_for_review_frame,
+):
     monkeypatch.chdir(tmp_path)
     monkeypatch.setattr(MainWindow, "_start_video_analysis", lambda self: None)
     app = QApplication.instance() or QApplication([])
@@ -604,8 +605,7 @@ def test_review_follows_playback_without_overriding_manual_timeline_use(video, t
         assert "Race 2" in window._names_group.title()
 
         window._seek_video(0)
-        now = [100.]
-        monkeypatch.setattr("mktracker.ui.main_window.time.monotonic", lambda: now[0])
+        now = review_clock
         window._toggle_playback()
         now[0] += 1.1
         window._update_frame()

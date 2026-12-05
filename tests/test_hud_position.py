@@ -110,7 +110,9 @@ def test_blue_eleventh_place_flash_does_not_read_first(reader):
         assert reader.read(frame_for(name)) == 11
 
 
-def test_position_follows_seek_playback_and_mode_without_affecting_live(tmp_path, monkeypatch, wait_for_review_frame):
+def test_position_follows_seek_playback_and_mode_without_affecting_live(
+    tmp_path, monkeypatch, review_clock, wait_for_review_frame,
+):
     monkeypatch.chdir(tmp_path)
     monkeypatch.setattr(MainWindow, "_start_video_analysis", lambda self: None)
     path = tmp_path / "positions.mp4"
@@ -133,8 +135,7 @@ def test_position_follows_seek_playback_and_mode_without_affecting_live(tmp_path
         window._seek_video(3)
         assert window._review_position.text() == "Race position: —"
         window._seek_video(0)
-        now = [100.]
-        monkeypatch.setattr("mktracker.ui.main_window.time.monotonic", lambda: now[0])
+        now = review_clock
         window._toggle_playback()
         now[0] += 1.1
         window._update_frame()
