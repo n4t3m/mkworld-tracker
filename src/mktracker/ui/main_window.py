@@ -1502,7 +1502,8 @@ class MainWindow(QMainWindow):
 
         self._debug_mode_check = QCheckBox("Enable debug mode")
         self._debug_mode_check.setToolTip(
-            "Emit additional logging during a race. Persisted in .env."
+            "Save extra Live View screenshots in the background, including voting, "
+            "finish and rank screens, and frames around race results."
         )
         self._debug_mode_check.setChecked(self._state_machine.debug_mode)
         self._debug_mode_check.toggled.connect(self._on_debug_mode_toggled)
@@ -1594,7 +1595,7 @@ class MainWindow(QMainWindow):
 
     def _on_debug_mode_toggled(self, checked: bool) -> None:
         save_debug_mode(checked)
-        self._live_runner.command(setattr, self._state_machine, "debug_mode", checked)
+        self._live_runner.command(self._state_machine.set_debug_mode, checked)
         self.statusBar().showMessage(
             f"Debug mode {'enabled' if checked else 'disabled'}", 2000,
         )

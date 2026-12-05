@@ -35,6 +35,7 @@ from mktracker.detection.preview_roster import PreviewRoster, preview_slot_count
 from mktracker.detection.track_select import TrackSelectDetector
 from mktracker.detection.vote_banner import VoteBannerDetector
 from mktracker.debug_config import load_debug_mode
+from mktracker.debug_frames import DebugFrameWriter
 from mktracker.discord_webhook import (
     EVENT_MATCH_END,
     EVENT_MATCH_START,
@@ -404,6 +405,8 @@ class GameStateMachine:
         )
         self._pre_results_dumped: bool = False
         self._post_results_count: int = 0
+        self._post_results_dir: Path | None = None
+        self._debug_frames = DebugFrameWriter()
         self._match_final_results: list[tuple[str, int]] | None = None
         self._gemini_match_results: dict | None = None
         self._local_final_standings: FinalStandings | None = None
@@ -523,6 +526,7 @@ class GameStateMachine:
         self._pre_results_buffer.clear()
         self._pre_results_dumped = False
         self._post_results_count = 0
+        self._post_results_dir = None
         self._match_final_results = None
         self._gemini_match_results = None
         self._local_final_standings = None
@@ -561,6 +565,8 @@ class GameStateMachine:
         """Release persistent local OCR workers when Live View shuts down."""
         self._stop_final_card_capture()
         self._race_result_prefetch = None
+        self._post_results_dir = None
+        self._debug_frames.close()
         if self._name_model is not None:
             self._name_model.close()
         if self._color_name_model is not None:
@@ -639,6 +645,8 @@ class GameStateMachine:
 
     @screen_reader
     def update(self, frame: np.ndarray) -> None:
+        if self._post_results_dir is not None:
+            self._capture_post_placement_frame(frame)
         if self._state is GameState.WAITING_FOR_MATCH:
             self._handle_waiting(frame)
         elif self._state is GameState.MATCH_STARTED:
@@ -655,6 +663,12 @@ class GameStateMachine:
             self._handle_reading_results(frame)
         elif self._state is GameState.FINALIZING_MATCH:
             self._handle_finalizing_match(frame)
+
+    def set_debug_mode(self, enabled: bool) -> None:
+        self.debug_mode = enabled
+        if not enabled:
+            self._pre_results_buffer.clear()
+            self._post_results_dir = None
 
     # -- state handlers ----------------------------------------------------
 
@@ -809,10 +823,9 @@ class GameStateMachine:
         if not self._finish_detector.is_active(frame):
             return
 
-        # Temporary debugging: log the frame that triggered FINISH detection.
-        _DEBUG_FINISH_DIR.mkdir(exist_ok=True)
-        ts = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
-        cv2.imwrite(str(_DEBUG_FINISH_DIR / f"{ts}.png"), frame)
+        if self.debug_mode:
+            ts = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
+            self._debug_frames.submit(_DEBUG_FINISH_DIR / f"{ts}.png", frame.copy())
         self._save_race_frame(frame, len(self._races), "finish")
         logger.info("Race finished — FINISH! detected")
         self._track_detector._last_match_time = time.monotonic()
@@ -833,6 +846,7 @@ class GameStateMachine:
         self._pre_results_buffer.clear()
         self._pre_results_dumped = False
         self._post_results_count = 0
+        self._post_results_dir = None
         self._transition(GameState.DETECTING_RACE_RANK)
 
     def _handle_detecting_rank(self, frame: np.ndarray) -> None:
@@ -841,12 +855,11 @@ class GameStateMachine:
         if elapsed < 2.0:
             return
 
-        # Save the full frame to debug_rank/ for LLM experimentation.
-        _DEBUG_RANK_DIR.mkdir(exist_ok=True)
-        ts = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
-        cv2.imwrite(str(_DEBUG_RANK_DIR / f"{ts}.png"), frame)
+        if self.debug_mode:
+            ts = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
+            self._debug_frames.submit(_DEBUG_RANK_DIR / f"{ts}.png", frame.copy())
         self._save_race_frame(frame, len(self._races), "rank")
-        logger.info("Race rank frame captured (1s after FINISH)")
+        logger.info("Race rank frame captured %.1fs after FINISH", elapsed)
 
         # Read the finish HUD on a background thread. The callback keeps a
         # late result attached to the match that produced this frame.
@@ -1018,11 +1031,9 @@ class GameStateMachine:
                 if now - self._colored_result_absent_since < 3.0:
                     self._start_grace_result_read(local_only)
                     return
-            if self.debug_mode and self._post_results_count < _DEBUG_PLACEMENT_CONTEXT:
-                self._post_results_count += 1
-                self._save_post_placement_frame(frame, self._post_results_count)
-                if self._post_results_count < _DEBUG_PLACEMENT_CONTEXT:
-                    return  # keep sampling for the rest of the post-burst window
+            if self.debug_mode:
+                self._post_results_dir = self._debug_placements_dir()
+                self._capture_post_placement_frame(frame)
             logger.info("Overall standings detected — reading %d buffered frames",
                         len(self._result_frames))
             self._finish_race_results(local_only=local_only)
@@ -2690,10 +2701,10 @@ class GameStateMachine:
         race_dir.mkdir(exist_ok=True)
         return race_dir
 
-    def _debug_placements_dir(self, race_num: int) -> Path:
-        d = self._race_dir(race_num) / "debug_placements"
-        d.mkdir(exist_ok=True)
-        return d
+    def _debug_placements_dir(self) -> Path | None:
+        if self._match_dir is None or not self._races:
+            return None
+        return self._match_dir / f"race_{len(self._races):02d}" / "debug_placements"
 
     def _dump_pre_placement_buffer(self) -> None:
         """Write the rolling pre-placement frame buffer to
@@ -2701,23 +2712,20 @@ class GameStateMachine:
         placement frame arrives in debug mode."""
         if not self._pre_results_buffer:
             return
-        race_num = len(self._races)
-        out_dir = self._debug_placements_dir(race_num)
-        for i, buf in enumerate(self._pre_results_buffer, 1):
-            cv2.imwrite(str(out_dir / f"pre_{i:02d}.png"), buf)
-        logger.info(
-            "Debug: saved %d pre-placement frames for race %d",
-            len(self._pre_results_buffer), race_num,
-        )
+        out_dir = self._debug_placements_dir()
+        if out_dir is not None:
+            for i, buf in enumerate(self._pre_results_buffer, 1):
+                self._debug_frames.submit(out_dir / f"pre_{i:02d}.png", buf)
         self._pre_results_buffer.clear()
 
-    def _save_post_placement_frame(self, frame: np.ndarray, n: int) -> None:
-        race_num = len(self._races)
-        out_dir = self._debug_placements_dir(race_num)
-        cv2.imwrite(str(out_dir / f"post_{n:02d}.png"), frame)
-        logger.debug(
-            "Debug: saved post-placement frame %d for race %d", n, race_num,
-        )
+    def _capture_post_placement_frame(self, frame: np.ndarray) -> None:
+        if self._post_results_dir is None:
+            return
+        self._post_results_count += 1
+        path = self._post_results_dir / f"post_{self._post_results_count:02d}.png"
+        self._debug_frames.submit(path, frame.copy())
+        if self._post_results_count >= _DEBUG_PLACEMENT_CONTEXT:
+            self._post_results_dir = None
 
     def _save_race_frame(self, frame: np.ndarray, race_num: int, label: str) -> None:
         race_dir = self._race_dir(race_num)
@@ -2725,11 +2733,6 @@ class GameStateMachine:
         path = race_dir / f"{safe}.png"
         cv2.imwrite(str(path), frame)
         logger.debug("Saved debug frame: %s", path)
-
-    def _debug_votes_dir(self, race_num: int) -> Path:
-        d = self._race_dir(race_num) / "debug_votes"
-        d.mkdir(exist_ok=True)
-        return d
 
     def _dispatch_vote_save(
         self,
@@ -2781,17 +2784,11 @@ class GameStateMachine:
         before track detection fired.  No-op if the buffer is empty
         (e.g. debug mode was toggled on partway through the state).
         """
-        if not self._pre_track_buffer:
+        if not self._pre_track_buffer or self._match_dir is None:
             return
-        out_dir = self._debug_votes_dir(race_num)
-        now = time.monotonic()
-        for i, (ts, vote_frame) in enumerate(self._pre_track_buffer, start=1):
-            path = out_dir / f"vote_{i:02d}.png"
-            cv2.imwrite(str(path), vote_frame)
-            logger.debug(
-                "Debug: saved votes frame %d (%.2fs before track detection): %s",
-                i, now - ts, path,
-            )
+        out_dir = self._match_dir / f"race_{race_num:02d}" / "debug_votes"
+        for i, (_ts, vote_frame) in enumerate(self._pre_track_buffer, start=1):
+            self._debug_frames.submit(out_dir / f"vote_{i:02d}.png", vote_frame)
 
     def _save_frame(self, frame: np.ndarray, label: str) -> None:
         if self._match_dir is None:

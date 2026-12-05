@@ -11,6 +11,7 @@ from __future__ import annotations
 
 from datetime import datetime
 from pathlib import Path
+from threading import Event
 
 import cv2
 import numpy as np
@@ -99,7 +100,31 @@ def _stub_finalise(monkeypatch: pytest.MonkeyPatch, calls: list[None]) -> None:
 
 
 def _placements_dir(sm: GameStateMachine) -> Path:
-    return sm._match_dir / f"race_{sm._current_race:02d}" / "debug_placements"
+    return sm._match_dir / f"race_{len(sm._races):02d}" / "debug_placements"
+
+
+def test_settings_toggle_describes_and_persists_debug_screenshots(tmp_path, monkeypatch):
+    from PySide6.QtWidgets import QApplication
+
+    from mktracker import debug_config
+    from mktracker.ui.main_window import MainWindow
+
+    monkeypatch.setattr(debug_config, "_ENV_PATH", tmp_path / ".env")
+    app = QApplication.instance() or QApplication([])
+    window = MainWindow()
+    try:
+        toggle = window._debug_mode_check
+        assert not toggle.isChecked()
+        assert "Save extra Live View screenshots in the background" in toggle.toolTip()
+        for checked in (True, False):
+            toggle.click()
+            window._live_runner.command(lambda: None).result(timeout=5)
+            assert toggle.isChecked() is checked
+            assert debug_config.load_debug_mode() is checked
+            assert window._state_machine.debug_mode is checked
+    finally:
+        window.close()
+        app.processEvents()
 
 
 # ---------------------------------------------------------------------------
@@ -179,6 +204,7 @@ class TestPrePlacementBuffer:
         for tag in [10, 11, 12, 99]:
             sm._handle_reading_results_gemini(_frame(tag))
 
+        sm.close()
         d = _placements_dir(sm)
         files = sorted(p.name for p in d.glob("pre_*.png"))
         assert files == ["pre_01.png", "pre_02.png", "pre_03.png"]
@@ -205,6 +231,7 @@ class TestPrePlacementBuffer:
         for tag in list(range(8)) + [100]:
             sm._handle_reading_results_gemini(_frame(tag))
 
+        sm.close()
         d = _placements_dir(sm)
         pre_files = sorted(d.glob("pre_*.png"))
         assert len(pre_files) == _DEBUG_PLACEMENT_CONTEXT == 5
@@ -242,6 +269,7 @@ class TestPrePlacementBuffer:
         sm._handle_reading_results_gemini(_frame(51))
         sm._handle_reading_results_gemini(_frame(52))
 
+        sm.close()
         d = _placements_dir(sm)
         pre_files = sorted(d.glob("pre_*.png"))
         assert len(pre_files) == 1
@@ -254,47 +282,65 @@ class TestPrePlacementBuffer:
 
 
 class TestPostPlacementWindow:
-    def test_post_window_captures_5_frames_then_transitions(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    @pytest.mark.parametrize("race_count,next_state", [
+        (4, GameState.WAITING_FOR_TRACK_PICK),
+        (1, GameState.FINALIZING_MATCH),
+    ])
+    def test_post_window_continues_after_the_immediate_transition(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, race_count, next_state,
     ):
-        sm = _setup_in_results_state(tmp_path, debug_mode=True)
+        sm = _setup_in_results_state(tmp_path, debug_mode=True, race_count=race_count)
         finalise_calls: list[None] = []
         _stub_finalise(monkeypatch, finalise_calls)
-        # 1 placement, then 5 non-placement frames.
-        _script_has_results(
-            monkeypatch, sm, [True] + [False] * _DEBUG_PLACEMENT_CONTEXT,
-        )
-
-        # Placement frame.
+        _script_has_results(monkeypatch, sm, [True, False])
+        ticks = []
+        handler = "_handle_racing" if race_count > 1 else "_handle_finalizing_match"
+        monkeypatch.setattr(sm, handler, lambda frame: ticks.append(int(frame[0, 0, 0])))
         sm._handle_reading_results_gemini(_frame(0))
-        assert sm._state is GameState.READING_RACE_RESULTS
-
-        # Resolve the race dir up front — _transition() bumps _current_race
-        # when it moves into WAITING_FOR_TRACK_PICK, so by the time we look
-        # at the filesystem afterwards the helper would resolve to the
-        # *next* race's directory.
-        d = _placements_dir(sm)
-
-        # First 4 non-placement frames stay in state.
-        for tag in range(1, _DEBUG_PLACEMENT_CONTEXT):
-            sm._handle_reading_results_gemini(_frame(tag))
-            assert sm._state is GameState.READING_RACE_RESULTS, (
-                f"transitioned too early after post frame {tag}"
-            )
-            assert finalise_calls == []
-
-        # Fifth non-placement frame triggers finalise + transition.
-        sm._handle_reading_results_gemini(_frame(_DEBUG_PLACEMENT_CONTEXT))
+        sm._handle_reading_results_gemini(_frame(1))
         assert finalise_calls == [None]
-        assert sm._state is GameState.WAITING_FOR_TRACK_PICK
+        assert sm.state is next_state
 
-        post_files = sorted(d.glob("post_*.png"))
+        for tag in range(2, _DEBUG_PLACEMENT_CONTEXT + 3):
+            sm.update(_frame(tag))
+        assert ticks == list(range(2, _DEBUG_PLACEMENT_CONTEXT + 3))
+        assert finalise_calls == [None]
+        sm.close()
+        post_files = sorted(_placements_dir(sm).glob("post_*.png"))
         assert [p.name for p in post_files] == [
             f"post_{i:02d}.png" for i in range(1, _DEBUG_PLACEMENT_CONTEXT + 1)
         ]
         # Tag preservation: post_NN.png contains the (NN)th post frame.
         for i, p in enumerate(post_files, start=1):
             assert _read_tag(p) == i
+
+    def test_slow_debug_write_cannot_hold_the_race_transition(self, tmp_path, monkeypatch):
+        sm = _setup_in_results_state(tmp_path, debug_mode=True)
+        _stub_finalise(monkeypatch, [])
+        _script_has_results(monkeypatch, sm, [True, False])
+        started = Event()
+        release = Event()
+        original = cv2.imwrite
+
+        def slow_write(path, frame):
+            if Path(path).name == "post_01.png":
+                started.set()
+                assert release.wait(5)
+            return original(path, frame)
+
+        monkeypatch.setattr(cv2, "imwrite", slow_write)
+        try:
+            sm._handle_reading_results_gemini(_frame(0))
+            sm._handle_reading_results_gemini(_frame(1))
+            assert sm.state is GameState.WAITING_FOR_TRACK_PICK
+            assert started.wait(5)
+            assert not (_placements_dir(sm) / "post_01.png").exists()
+            sm.set_debug_mode(False)
+            assert sm._post_results_dir is None
+        finally:
+            release.set()
+            sm.close()
+        assert _read_tag(_placements_dir(sm) / "post_01.png") == 1
 
     def test_no_post_files_until_burst_ends(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
@@ -328,12 +374,14 @@ class TestBufferLifecycle:
         sm._pre_results_buffer.append(_frame(1))
         sm._pre_results_dumped = True
         sm._post_results_count = 3
+        sm._post_results_dir = _placements_dir(sm)
 
         sm.reset()
 
         assert len(sm._pre_results_buffer) == 0
         assert sm._pre_results_dumped is False
         assert sm._post_results_count == 0
+        assert sm._post_results_dir is None
 
     def test_handle_race_ending_clears_buffers(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
@@ -345,6 +393,7 @@ class TestBufferLifecycle:
         sm._pre_results_buffer.append(_frame(1))
         sm._pre_results_dumped = True
         sm._post_results_count = 4
+        sm._post_results_dir = _placements_dir(sm)
         sm._state = GameState.WAITING_FOR_RACE_END
 
         # Stub the FINISH detector to immediately fire.
@@ -354,4 +403,5 @@ class TestBufferLifecycle:
         assert len(sm._pre_results_buffer) == 0
         assert sm._pre_results_dumped is False
         assert sm._post_results_count == 0
+        assert sm._post_results_dir is None
         assert sm._state is GameState.DETECTING_RACE_RANK
