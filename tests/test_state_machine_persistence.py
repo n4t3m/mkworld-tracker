@@ -899,6 +899,80 @@ class TestStrictPersistenceAndManualStart:
 
     # -- end-to-end ghost vs manual scenarios -----------------------------
 
+    @pytest.mark.parametrize("race_number,expected_state,repeated", [
+        (2, GameState.WAITING_FOR_TRACK_PICK, True),
+        (4, GameState.FINALIZING_MATCH, True),
+        (4, GameState.FINALIZING_MATCH, False),
+    ])
+    def test_advance_saves_only_corroborated_placements(
+        self, tmp_path, race_number, expected_state, repeated,
+    ):
+        sm = GameStateMachine()
+        _start_match(sm, tmp_path)
+        sm._state = GameState.READING_RACE_RESULTS
+        sm._result_reader_mode = "ocr"
+        sm._current_race = race_number
+        sm._races = [RaceInfo("Acorn Heights", (), expected_players=12) for _ in range(race_number)]
+        sm._race_name_votes.add({"type": "race", "results": [(1, "Alice"), (2, "Draft"), (4, "Bob")]},
+                                frame_id=1)
+        if repeated:
+            sm._race_name_votes.add({"type": "race", "results": [(1, "Alice"), (4, "Bob")]},
+                                    frame_id=2)
+        sm._race_placements = {1: "Alice", 2: "Draft", 4: "Bob"}
+
+        sm.advance()
+
+        expected = [(1, "Alice"), (4, "Bob")] if repeated else []
+        assert sm.state is expected_state
+        assert sm.races[-1].placements == tuple(expected)
+        assert [(row.place, row.name) for row in MatchRecord.load(tmp_path).races[-1].placements] == expected
+
+    @pytest.mark.parametrize("teams,reader_slot", [
+        ("No Teams", "_dark_race_result_model"),
+        ("Two Teams", "_race_result_model"),
+    ])
+    def test_advance_processes_buffered_model_frames_locally(self, tmp_path, monkeypatch, teams, reader_slot):
+        from types import SimpleNamespace
+
+        import numpy as np
+        import mktracker.state_machine as sm_mod
+
+        sm = GameStateMachine()
+        _start_match(sm, tmp_path, _settings(race_count=1, teams=teams))
+        sm._state = GameState.READING_RACE_RESULTS
+        sm._result_reader_mode = "gemini"
+        sm._current_race = 1
+        roster = ("Alice", "Draft", "Bob") + tuple(f"Player {i}" for i in range(9))
+        sm._races = [RaceInfo("Acorn Heights", roster, expected_players=12)]
+        sm._result_frames = [np.full((16, 16, 3), tag, dtype=np.uint8) for tag in (1, 2)]
+        grades = {1: [(1, "Alice"), (2, "Draft"), (4, "Bob")], 2: [(1, "Alice"), (4, "Bob")]}
+        reader = SimpleNamespace(disabled=False, read=lambda frame, _grid: {
+            "type": "race", "results": grades[int(frame[0, 0, 0])],
+        })
+        monkeypatch.setattr(sm, reader_slot, reader)
+        monkeypatch.setattr(sm._result_detector, "detect", lambda _frame, **_kwargs: {
+            "type": "race", "row_centers": {1: 1, 2: 4, 4: 8},
+        })
+        monkeypatch.setattr(sm_mod, "load_api_key", lambda: "configured")
+        external_reads = []
+        monkeypatch.setattr(sm_mod, "request_race_results", lambda *_args, **_kwargs: external_reads.append(True))
+        notifications = []
+        monkeypatch.setattr(sm, "_notify_race_results", notifications.append)
+
+        sm.advance()
+
+        assert sm.state is GameState.FINALIZING_MATCH
+        assert sm._result_frames == []
+        job = sm._last_local_results_job
+        assert job is not None
+        job.join(timeout=5)
+        assert not job.is_alive()
+        record = MatchRecord.load(tmp_path)
+        assert [(row.place, row.name) for row in record.races[-1].placements] == [
+            (1, "Alice"), (4, "Bob"),
+        ]
+        assert external_reads == notifications == []
+
     def test_pure_ghost_advance_writes_nothing(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
     ):

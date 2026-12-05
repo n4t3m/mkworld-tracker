@@ -486,6 +486,10 @@ class MainWindow(QMainWindow):
         actionbar.addWidget(start_manual_btn)
 
         advance_btn = QPushButton("Advance State")
+        advance_btn.setToolTip(
+            "Move to the next tracking step. From Race Results, process the collected frames, "
+            "save corroborated placements, and look for final standings after the last race."
+        )
         advance_btn.clicked.connect(self._on_advance)
         actionbar.addWidget(advance_btn)
 

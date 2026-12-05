@@ -627,6 +627,9 @@ class GameStateMachine:
 
     def advance(self) -> None:
         """Manually advance to the next logical state."""
+        if self._state is GameState.READING_RACE_RESULTS and self._races:
+            self._finish_race_results(local_only=True, confirmed_only=True)
+            return
         next_state = self._ADVANCE_ORDER.get(self._state)
         if next_state is None:
             return
@@ -936,8 +939,7 @@ class GameStateMachine:
             logger.warning(
                 "Race results reading timed out after %.0fs", elapsed,
             )
-            self._finalise_race_placements(local_only=local_only)
-            self._transition(self._state_after_race_results())
+            self._finish_race_results(local_only=local_only)
             return
 
         if self._result_reader_mode != "ocr":
@@ -1023,8 +1025,7 @@ class GameStateMachine:
                     return  # keep sampling for the rest of the post-burst window
             logger.info("Overall standings detected — reading %d buffered frames",
                         len(self._result_frames))
-            self._finalise_race_placements(local_only=local_only)
-            self._transition(self._state_after_race_results())
+            self._finish_race_results(local_only=local_only)
         elif self.debug_mode:
             # Pre-placement window: keep a rolling buffer of the most recent
             # frames so we can dump them once placements first appear.
@@ -1184,8 +1185,7 @@ class GameStateMachine:
                 if self._race_overall_frames < 3:
                     return
             logger.info("Overall standings detected — race results complete")
-            self._finalise_race_placements()
-            self._transition(self._state_after_race_results())
+            self._finish_race_results()
 
     def _handle_finalizing_match(self, frame: np.ndarray) -> None:
         if self._final_card_read is not None:
@@ -1660,7 +1660,11 @@ class GameStateMachine:
             return GameState.FINALIZING_MATCH
         return GameState.WAITING_FOR_TRACK_PICK
 
-    def _finalise_race_placements(self, *, local_only: bool = False) -> None:
+    def _finish_race_results(self, *, local_only: bool = False, confirmed_only: bool = False) -> None:
+        self._finalise_race_placements(local_only=local_only, confirmed_only=confirmed_only)
+        self._transition(self._state_after_race_results())
+
+    def _finalise_race_placements(self, *, local_only: bool = False, confirmed_only: bool = False) -> None:
         """Log and store accumulated race placements.
 
         Collected keyed frames go through the trained team reader in a
@@ -1683,6 +1687,10 @@ class GameStateMachine:
             player_count = self.player_count or 0
             expected = (24 if teams_setting == "No Teams" else
                         self._expected_result_size() or player_count)
+            manual_options = {"confirmed_only": True} if confirmed_only else {}
+            if confirmed_only:
+                recorded = self._races[race_index].expected_players
+                expected = recorded or self._expected_result_size() or 24
             previous_teams = self._previous_result_teams(race_index, expected)
             preview = self._preview_roster.names()
             roster = (preview if len(preview) == expected else
@@ -1703,7 +1711,7 @@ class GameStateMachine:
                           self._match_dir, race_log_dir, roster, teams_setting),
                     kwargs={"local_only": local_only, "pre_frames": pre_frames,
                             "previous_teams": previous_teams, "expected_players": expected,
-                            "prefetch": prefetch},
+                            "prefetch": prefetch, **manual_options},
                     name=f"race-{race_num}-model-results", daemon=True,
                 )
                 if local_only:
@@ -1713,39 +1721,46 @@ class GameStateMachine:
             dark_reader = self._dark_race_result_model
             if (teams_setting == "No Teams" and (len(roster) == 24 or local_only) and
                     dark_reader is not None and not dark_reader.disabled):
+                options = {"local_only": True, **manual_options} if local_only else {}
+                if confirmed_only:
+                    options["expected_players"] = expected
                 job = threading.Thread(
                     target=self._read_keyed_dark_race_results_model,
                     args=(frames, pre_frames, race_index, self._match_seq,
                           self._match_dir, race_log_dir, roster),
-                    kwargs={"local_only": True} if local_only else {},
+                    kwargs=options,
                     name=f"race-{race_num}-dark-model-results", daemon=True,
                 )
+                if confirmed_only:
+                    self._last_local_results_job = job
                 job.start()
                 return
-            if local_only:
+            if not local_only:
+                request_race_results(
+                    frames, race_num,
+                    self._make_results_callback(
+                        race_index, self._match_seq, self._match_dir,
+                    ),
+                    log_dir=race_log_dir,
+                    teams_setting=teams_setting,
+                )
                 return
-            request_race_results(
-                frames, race_num,
-                self._make_results_callback(
-                    race_index, self._match_seq, self._match_dir,
-                ),
-                log_dir=race_log_dir,
-                teams_setting=teams_setting,
-            )
-            return
+            if not confirmed_only:
+                return
 
         # OCR path — use accumulated placements.
-        if not self._race_placements:
+        placements = (self._race_name_votes.placements() if confirmed_only else
+                      sorted(self._race_placements.items()))
+        if not placements:
             logger.info("No race placements captured")
             self._save_match_record()
             return
 
-        logger.info("Race placements collected (%d):", len(self._race_placements))
-        for p in sorted(self._race_placements):
-            logger.info("  %2d. %s", p, self._race_placements[p])
+        logger.info("Race placements collected (%d):", len(placements))
+        for place, name in placements:
+            logger.info("  %2d. %s", place, name)
 
         if self._races:
-            placements = sorted(self._race_placements.items())
             teams_setting = self._match_settings.teams if self._match_settings else "No Teams"
             expected = self._races[-1].expected_players
             evidence = self._result_evidence(self._race_name_votes, self._race_team_color_votes)
@@ -1753,11 +1768,11 @@ class GameStateMachine:
                       {place: votes.most_common(1)[0][0]
                        for place, votes in self._race_team_color_votes.items() if votes})
             structured = local_race_teams(placements, colors, teams_setting) if (
-                not expected or len(placements) == expected) else None
-            self._store_race_results(len(self._races) - 1, self._match_seq,
-                                     self._match_dir, structured, placements,
-                                     local=True, notify=False,
-                                     evidence=evidence)
+                len(placements) == expected or not (expected or confirmed_only)) else None
+            self._store_local_keyed_race_results(
+                len(self._races) - 1, self._match_seq, self._match_dir, structured, placements,
+                evidence=evidence, notify=False, confirmed_only=confirmed_only,
+            )
 
     def _read_keyed_race_results_model(
         self, frames: list[np.ndarray], race_index: int, match_seq: int,
@@ -1765,7 +1780,7 @@ class GameStateMachine:
         teams_setting: str = "Two Teams",
         *, local_only: bool = False, pre_frames: list[np.ndarray] | None = None,
         previous_teams: dict[str, str] | None = None, expected_players: int | None = None,
-        prefetch: _RaceResultPrefetch | None = None,
+        prefetch: _RaceResultPrefetch | None = None, confirmed_only: bool = False,
     ) -> None:
         """Read collected team frames without blocking Live View."""
         race_num = race_index + 1
@@ -1905,6 +1920,7 @@ class GameStateMachine:
                 self._store_local_keyed_race_results(
                     race_index, match_seq, match_dir, structured, placements,
                     evidence=self._result_evidence(votes, color_votes),
+                    confirmed_only=confirmed_only,
                 )
                 logger.info("Race %d: trained model resolved all %d team placements",
                             race_num, len(placements))
@@ -1924,7 +1940,7 @@ class GameStateMachine:
             if disconnect:
                 self._store_local_keyed_race_results(
                     race_index, match_seq, match_dir, None, placements,
-                    evidence=evidence, disconnect=disconnect,
+                    evidence=evidence, disconnect=disconnect, confirmed_only=confirmed_only,
                 )
                 logger.info("Race %d: scored a confirmed 11-player board with %s disconnected",
                             race_num, disconnect.name)
@@ -1941,7 +1957,7 @@ class GameStateMachine:
                 if structured is None and previous_teams:
                     structured = self._teams_from_same_roster(placements, colors, teams_setting, previous_teams)
             self._store_local_keyed_race_results(race_index, match_seq, match_dir, structured, placements,
-                                                 evidence=evidence)
+                                                 evidence=evidence, confirmed_only=confirmed_only)
             logger.info("Race %d: local model read %d placements", race_num, len(placements))
             return
         request_race_results(
@@ -2212,6 +2228,7 @@ class GameStateMachine:
         self, frames: list[np.ndarray], pre_frames: list[np.ndarray],
         race_index: int, match_seq: int, match_dir: Path | None,
         log_dir: Path | None, roster: list[str], *, local_only: bool = False,
+        confirmed_only: bool = False, expected_players: int = 24,
     ) -> None:
         """Read a scrolling 24p no-team board, including its leading tail."""
         race_num = race_index + 1
@@ -2234,7 +2251,7 @@ class GameStateMachine:
                 # before spending time on 320px name inference.
                 covered = set().union(*(set(grid["row_centers"])
                                         for _, _, grid in candidates))
-                if set(range(1, 25)) <= covered:
+                if expected_players == 24 and set(range(1, 25)) <= covered:
                     remaining = set(range(1, 25))
                     pending = list(candidates)
                     ordered = []
@@ -2278,15 +2295,20 @@ class GameStateMachine:
                 self._store_local_keyed_race_results(
                     race_index, match_seq, match_dir, structured, placements,
                     evidence=self._result_evidence(votes),
+                    confirmed_only=confirmed_only,
                 )
                 logger.info("Race %d: trained model resolved all 24 placements", race_num)
                 return
-            logger.info("Race %d: trained 24p result incomplete; using Gemini", race_num)
+            logger.info("Race %d: trained dark result incomplete", race_num)
         except Exception:
-            logger.exception("Race %d: trained 24p result failed; using Gemini", race_num)
+            logger.exception("Race %d: trained dark result failed", race_num)
         if local_only:
-            self._store_local_keyed_race_results(race_index, match_seq, match_dir, None,
-                                                 votes.placements(), evidence=self._result_evidence(votes))
+            placements = [(place, name) for place, name in votes.placements()
+                          if 1 <= place <= expected_players]
+            self._store_local_keyed_race_results(
+                race_index, match_seq, match_dir, None, placements,
+                evidence=self._result_evidence(votes), confirmed_only=confirmed_only,
+            )
             return
         request_race_results(
             frames, race_num,
@@ -2321,9 +2343,19 @@ class GameStateMachine:
         self, race_index: int, match_seq: int, match_dir: Path | None,
         structured: dict | None, placements: list[tuple[int, str]], *,
         evidence: dict[str, dict] | None = None, disconnect: RaceDisconnect | None = None,
+        notify: bool = True, confirmed_only: bool = False,
     ) -> None:
+        if confirmed_only:
+            notify = False
+            evidence = evidence or {}
+            confirmed = [(place, name) for place, name in placements
+                         if evidence.get(str(place), {}).get("status") == "confirmed"]
+            if len(confirmed) != len(placements):
+                structured = None
+                disconnect = None
+            placements = confirmed
         self._store_race_results(race_index, match_seq, match_dir, structured,
-                                 placements, local=True, evidence=evidence, disconnect=disconnect)
+                                 placements, local=True, notify=notify, evidence=evidence, disconnect=disconnect)
 
     def _store_race_results(
         self, race_index: int, match_seq: int, match_dir: Path | None,
