@@ -77,7 +77,7 @@ _FALLBACK_SETTINGS = MatchSettings(
 
 _RACE_DIR_RE = re.compile(r"^race_(\d+)$")
 _PLACEMENT_FRAME_RE = re.compile(r"^placement_(\d+)\.png$")
-_TIMESTAMP_RE = re.compile(r"^(\d{8})_(\d{6})$")
+_TIMESTAMP_RE = re.compile(r"^(\d{8})_(\d{6})(?:_\d{4,})?$")
 
 
 # ---------------------------------------------------------------------------

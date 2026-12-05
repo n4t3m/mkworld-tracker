@@ -10,6 +10,7 @@ import unicodedata
 from collections.abc import Callable
 from datetime import datetime
 from enum import Enum, auto
+from itertools import count
 from pathlib import Path
 from queue import Empty, Queue
 from threading import Event
@@ -101,6 +102,19 @@ _FINAL_CARD_RETRY_SECONDS = 10.0
 _FINAL_CARD_SAMPLE_INTERVAL = 2.0
 _FINAL_CARD_MAX_FRAMES = 6
 _FINAL_CARD_BANNER_GRACE = 1.0
+
+
+def _create_match_dir(started_at: datetime) -> Path:
+    """Reserve a directory without reusing a match's callback destination."""
+    timestamp = started_at.strftime("%Y%m%d_%H%M%S")
+    for index in count(1):
+        name = timestamp if index == 1 else f"{timestamp}_{index:04d}"
+        folder = _MATCHES_DIR / name
+        try:
+            folder.mkdir(parents=True)
+        except FileExistsError:
+            continue
+        return folder
 
 
 def _format_winner_line(standings: FinalStandings) -> str:
@@ -605,11 +619,11 @@ class GameStateMachine:
                 "start_manual_match: ignored — no match settings configured",
             )
             return False
-        self._match_seq += 1
         now = datetime.now()
+        match_dir = _create_match_dir(now)
+        self._match_seq += 1
         self._match_started_at = now
-        self._match_dir = _MATCHES_DIR / now.strftime("%Y%m%d_%H%M%S")
-        self._match_dir.mkdir(parents=True, exist_ok=True)
+        self._match_dir = match_dir
         s = self._match_settings
         logger.info(
             "Manual match started — %s, %s, %s, %s, %d races, %s",
@@ -676,14 +690,14 @@ class GameStateMachine:
         settings = self._match_detector.detect(frame)
         if settings is None:
             return
+        now = datetime.now()
+        match_dir = _create_match_dir(now)
         with self._races_lock:
             self._match_seq += 1
             self._clear_match_data()
             self._match_settings = settings
-            now = datetime.now()
             self._match_started_at = now
-            self._match_dir = _MATCHES_DIR / now.strftime("%Y%m%d_%H%M%S")
-            self._match_dir.mkdir(parents=True, exist_ok=True)
+            self._match_dir = match_dir
         self._save_frame(frame, "match_settings")
         logger.info(
             "Match detected — %s, %s, %s, %s, %d races, %s",
@@ -2695,8 +2709,7 @@ class GameStateMachine:
     def _race_dir(self, race_num: int) -> Path:
         """Return the debug directory for a given race, creating it if needed."""
         if self._match_dir is None:
-            self._match_dir = _MATCHES_DIR / datetime.now().strftime("%Y%m%d_%H%M%S")
-            self._match_dir.mkdir(parents=True, exist_ok=True)
+            self._match_dir = _create_match_dir(datetime.now())
         race_dir = self._match_dir / f"race_{race_num:02d}"
         race_dir.mkdir(exist_ok=True)
         return race_dir
@@ -2792,8 +2805,7 @@ class GameStateMachine:
 
     def _save_frame(self, frame: np.ndarray, label: str) -> None:
         if self._match_dir is None:
-            self._match_dir = _MATCHES_DIR / datetime.now().strftime("%Y%m%d_%H%M%S")
-            self._match_dir.mkdir(parents=True, exist_ok=True)
+            self._match_dir = _create_match_dir(datetime.now())
         safe = re.sub(r"[^\w\-]", "_", label)
         path = self._match_dir / f"{safe}.png"
         cv2.imwrite(str(path), frame)

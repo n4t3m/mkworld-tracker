@@ -800,6 +800,46 @@ class TestStrictPersistenceAndManualStart:
         assert sm._match_dir.parent == tmp_path
         assert (sm._match_dir / "match.json").exists()
 
+    @pytest.mark.parametrize("automatic", [False, True], ids=["manual", "detected"])
+    def test_same_second_matches_keep_late_results_separate(self, tmp_path, monkeypatch, automatic):
+        import numpy as np
+        import mktracker.state_machine as sm_mod
+
+        class FrozenDatetime(datetime):
+            @classmethod
+            def now(cls):
+                return cls(2026, 12, 4, 12, 0)
+
+        monkeypatch.setattr(sm_mod, "datetime", FrozenDatetime)
+        monkeypatch.setattr(sm_mod, "_MATCHES_DIR", tmp_path)
+        sm = GameStateMachine()
+        monkeypatch.setattr(sm, "_notify_match_started", lambda **_kwargs: None)
+        sm.match_settings = _settings()
+        assert sm.start_manual_match()
+        first = sm.current_match_dir
+        sm._races = [RaceInfo(track_name="Acorn Heights", players=("Alice",))]
+        sm._save_match_record()
+        late_rank = sm._make_rank_callback(0, sm._match_seq, first)
+
+        sm.reset()
+        if automatic:
+            monkeypatch.setattr(sm._match_detector, "detect", lambda _frame: _settings())
+            sm.update(np.zeros((1080, 1920, 3), dtype=np.uint8))
+        else:
+            sm.match_settings = _settings()
+            assert sm.start_manual_match()
+        second = sm.current_match_dir
+        assert second != first
+        sm._races = [RaceInfo(track_name="Peach Stadium", players=("Bob",))]
+        sm._save_match_record()
+
+        late_rank(5)
+        first_race = MatchRecord.load(first).races[0]
+        second_race = MatchRecord.load(second).races[0]
+        assert (first_race.track_name, first_race.user_rank) == ("Acorn Heights", 5)
+        assert (second_race.track_name, second_race.user_rank) == ("Peach Stadium", None)
+        assert sm.races[0].race_rank is None
+
     def test_start_manual_match_writes_initial_record(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
     ):
