@@ -160,7 +160,7 @@ def main(*, capture_webhook=None) -> None:
         state = machine.state.name
         machine.update(game_frame(frame))
         latencies.append({"seconds": clock.seconds, "state": state, "phase": phase,
-                          "wall_seconds": time.monotonic() - before, "interval": interval / fps})
+                          "wall_seconds": time.monotonic() - before, "interval": interval / 30})
         updates += 1
 
     probe_end = min(stop_frame, first_frame + round(args.probe_seconds * fps))

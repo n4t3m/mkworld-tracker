@@ -1,7 +1,11 @@
 """Verify cached boundaries against the original video and render review sheets."""
 import argparse
 import json
+import os
 from pathlib import Path
+from urllib.error import URLError
+from urllib.parse import urlsplit
+from urllib.request import OpenerDirector, Request
 
 import cv2
 import numpy as np
@@ -9,7 +13,7 @@ import numpy as np
 from mktracker.capture.video_source import VideoCapture
 from mktracker.detection.race_finish import RaceFinishDetector
 from mktracker.detection.race_results import RaceResultDetector
-from mktracker.video_analysis import has_result_table, read_course
+from mktracker.video_analysis import analyze_video, has_result_table, read_course
 from mktracker.video_timeline import VideoTimeline, timestamp
 
 def main() -> None:
@@ -17,10 +21,50 @@ def main() -> None:
     parser.add_argument("source")
     parser.add_argument("--expected-races", type=int, required=True)
     parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--fresh", action="store_true",
+                        help="Analyze from scratch using a cache inside the output directory")
     parser.add_argument("--check-ui", action="store_true")
     parser.add_argument("--scan-hud", action="store_true",
                         help="Finish the Video Review HUD scan before checking playback")
     args = parser.parse_args()
+    args.source = str(Path(args.source).resolve())
+    args.output = args.output.resolve()
+    args.output.mkdir(parents=True, exist_ok=True)
+    if args.fresh:
+        from mktracker.detection import name_model
+        from mktracker.detection.font_symbols import configured_font_path
+
+        root = Path.cwd()
+        original_setting = name_model._setting
+
+        def workspace_model_path(key):
+            value = original_setting(key)
+            return str(root / value) if value else ""
+
+        name_model._setting = workspace_model_path
+        font = configured_font_path()
+        if font:
+            os.environ["GAME_FONT_PATH"] = str(Path(font).resolve())
+        cache = args.output / "run"
+        cache.mkdir()
+        os.chdir(cache)
+
+    # A replay may open the UI, which normally loads its configured services.
+    from mktracker import discord_webhook, gemini_client
+
+    discord_webhook._ENV_PATH = args.output / "replay.env"
+    gemini_client._ENV_PATH = discord_webhook._ENV_PATH
+    original_open = OpenerDirector.open
+
+    def open_local(opener, request, *args, **kwargs):
+        url = request.full_url if isinstance(request, Request) else request
+        if urlsplit(url).scheme in ("http", "https"):
+            raise URLError("HTTP is disabled during recording verification")
+        return original_open(opener, request, *args, **kwargs)
+
+    OpenerDirector.open = open_local
+    if args.fresh:
+        analyze_video(args.source)
     capture = VideoCapture()
     assert capture.open_file(args.source)
     timeline = VideoTimeline.load(args.source, capture.duration)
@@ -36,7 +80,7 @@ def main() -> None:
         assert race.finish is not None and previous_finish < race.start < race.finish
         previous_finish = race.finish
         tiles = []
-        checks = {"race": number, "course": race.track}
+        checks = {"race": number, "course": race.track, "placements": race.placements}
         for kind, seconds in [("preview", race.start), ("finish", race.finish), ("results", race.results)]:
             assert seconds is not None, f"Race {number}: missing {kind}"
             capture.seek(seconds)
@@ -81,15 +125,17 @@ def main() -> None:
               f"{len(timeline.item_held_intervals)} held-item intervals.")
 
     if args.check_ui:
-        import os
         os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
-        from PySide6.QtCore import Qt, QEventLoop, QTimer
+        from PySide6.QtCore import Qt, QEventLoop, QSettings, QTimer
         from PySide6.QtGui import QFont, QFontDatabase
         from PySide6.QtTest import QTest
         from PySide6.QtWidgets import QApplication
         from mktracker.ui.main_window import MainWindow
         # Validate the saved cache without starting another background scan.
         MainWindow._start_video_analysis = lambda *args, **kwargs: None
+        QSettings.setDefaultFormat(QSettings.Format.IniFormat)
+        for scope in (QSettings.Scope.UserScope, QSettings.Scope.SystemScope):
+            QSettings.setPath(QSettings.Format.IniFormat, scope, str(args.output / scope.name))
         app = QApplication([])
         if Path("C:/Windows/Fonts/segoeui.ttf").exists():
             QFontDatabase.addApplicationFont("C:/Windows/Fonts/segoeui.ttf")
@@ -128,12 +174,25 @@ def main() -> None:
             assert finish_count == len(report)
             assert starts == {i: race.start for i, race in enumerate(timeline.races)}
             window._seek_video(timeline.races[0].start)
-            start_position = window._capture.position
+            start_position = window._review_seconds
             QTest.mouseClick(window._play_btn, Qt.MouseButton.LeftButton)
             playback_wait = QEventLoop()
-            QTimer.singleShot(800, playback_wait.quit)
+            progress_timer = QTimer()
+
+            def check_progress():
+                if window._review_seconds > start_position + .1:
+                    playback_wait.quit()
+
+            progress_timer.timeout.connect(check_progress)
+            progress_timer.start(25)
+            timeout = QTimer()
+            timeout.setSingleShot(True)
+            timeout.timeout.connect(playback_wait.quit)
+            timeout.start(10000)
             playback_wait.exec()
-            assert window._capture.position > start_position + .1, "Playback did not advance"
+            progress_timer.stop()
+            timeout.stop()
+            assert window._review_seconds > start_position + .1, "Playback did not advance"
             for i in range(window._timeline_list.count()):
                 item = window._timeline_list.item(i)
                 window._timeline_list.scrollToItem(item)

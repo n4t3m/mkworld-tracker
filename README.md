@@ -555,6 +555,53 @@ uv run --locked --group test python -m pytest --run-ocr-inference -m ocr_inferen
 uv run --locked --group test python -m pytest --run-ocr-inference -m ocr_font -q -rs
 ```
 
+### Full-workflow recording tests
+
+The default suite generates a 12-race MP4 in a temporary directory. It replays
+the recording through the Live View tracking runner and checks the saved match,
+then analyzes it in Video Review and checks the cached race timeline and direct
+seeks. Fixed detection replies keep the test independent of OCR hardware and
+installed checkpoints.
+
+For real footage, keep the recording outside the repository and label a
+known match yourself. Use a recording that shows the room rules, course
+previews, finish banners, and result boards. Save the expectations as JSON.
+The example below describes one race. Add an entry for each race in order.
+
+```json
+{
+  "races": [
+    {
+      "course": "Acorn Heights",
+      "min_placements": 12,
+      "placements": {"1": "Example player"},
+      "finish_seconds": [48.0, 49.5],
+      "results_seconds": [51.0, 53.0]
+    }
+  ],
+  "live_final_standings": true
+}
+```
+
+Only `course` is required for each race. Placement expectations apply to both
+workflows. Timestamp ranges apply to Video Review. Set `live_final_standings`
+when the recording includes a final card that Live View should save.
+
+```bash
+uv run --locked python scripts/check_recording_regression.py "/local/match.mp4" "/local/match-labels.json" --output analysis/match-check --check-ui
+```
+
+Use a new output directory for each run. The checker replays Live View with the
+configured local OCR models, then builds a fresh Video Review cache. It saves
+details in `regression.json` alongside the logs. Player-name differences in
+capitalization, whitespace, and punctuation or symbols appear as warnings.
+Spelling changes, missing placements, and other mismatches with the labels fail
+the check. When two players on a labeled board share the same normalized
+spelling, the checker requires their full names to tell them apart.
+`--check-ui` also exercises playback and timeline clicks offscreen. Discord and
+Gemini delivery are disabled during the check. Capture-card behavior and
+real-time throughput need a separate live capture check.
+
 ### OCR development probes
 
 Run these from the repository root after installing the dependencies. They are
