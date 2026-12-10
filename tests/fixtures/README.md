@@ -7,7 +7,15 @@ No COM, 12 Races, and 10 seconds. The earlier card is approximately 46 pixels
 farther right. The second frame exposed a fixed crop cutting off the leading
 `1` and reading `2 Races` with high model confidence.
 
-`test_match_settings_model.py` verifies both originals plus generated 720p,
+`match_settings/12p-capture-bright-sky.jpg` is the Dec. 8, 2026 capture at
+19:11:55. It shows the same settings while the bright sky connects to the
+white rim in the detector's mask. `12p-capture-without-confirmation.jpg` is the
+19:11:58 capture from the same room, after the confirmation banner disappears.
+`match_settings/12p-vod-sep21-bright-sky.jpg` is frame 584 (0:19.467 at 30 fps)
+from `2026-09-21 18-09-47.mp4`. It has the same six values and confirmation,
+with bright sky touching the rim in a different lobby scene.
+
+`test_match_settings_model.py` verifies the captures plus generated 720p,
 asymmetric horizontal/vertical padding, and JPEG quality-60 versions. These
 transformations test capture geometry and compression; they are not additional
 independent recordings. Missing-banner variants must not start a match.
@@ -16,7 +24,7 @@ Run `uv run python scripts/audit_rules_fixtures.py` from the repository root
 with the dark checkpoint configured to audit every image fixture as a rules
 positive/negative. It also checks resizing, asymmetric padding, and JPEG
 compression for full screenshots and writes per-image results to
-`analysis/rules-fixture-audit.json`. The two rules fixtures above are the
+`analysis/rules-fixture-audit.json`. The confirmed rules fixtures are the
 positive labels; unexpected matches elsewhere require visual review. Small
 HUD crops are checked as negatives, not treated as full screenshots.
 

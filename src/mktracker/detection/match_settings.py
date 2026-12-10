@@ -38,29 +38,41 @@ def _fuzzy(text: str, options: tuple[str, ...]) -> str | None:
     return matches[0] if matches else None
 
 
-def _normalize_settings_card(frame: np.ndarray) -> np.ndarray | None:
-    """Align the visible white card before using card-relative OCR regions.
-
-    Capture padding and recording offsets move the card within the frame.
-    Its connected white rim and body give us an anchor independent of text.
-    The rules banner is still required after alignment to reject other cards.
-    """
-    h, w = frame.shape[:2]
-    hsv = cv2.cvtColor(frame, cv2.COLOR_BGR2HSV)
-    white = ((hsv[:, :, 1] < 65) & (hsv[:, :, 2] > 185)).astype(np.uint8) * 255
-    contours, _ = cv2.findContours(white, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+def _card_bounds(mask: np.ndarray, aspect_min: float, aspect_max: float) -> tuple[int, int, int, int] | None:
+    h, w = mask.shape
+    contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
     for contour in sorted(contours, key=cv2.contourArea, reverse=True):
         x, y, width, height = cv2.boundingRect(contour)
-        if not (width > .45 * w and height > .45 * h
-                and 1.2 < width / height < 2.0
+        if (0 < x < x + width < w and 0 < y < y + height < h
+                and width > .45 * w and height > .45 * h
+                and aspect_min < width / height < aspect_max
                 and cv2.contourArea(contour) > .8 * width * height):
-            continue
-        # Reference card bounds, not reference recording bounds. Scaling the
-        # whole image also preserves the banner immediately below the card.
-        sx, sy = 1292 / width, 848 / height
-        matrix = np.float32([[sx, 0, 317 - x * sx], [0, sy, 120 - y * sy]])
-        return cv2.warpAffine(frame, matrix, (1920, 1080))
+            return x, y, width, height
     return None
+
+
+def _normalize_settings_card(frame: np.ndarray) -> np.ndarray | None:
+    """Align the white card before cropping its values and confirmation."""
+    hsv = cv2.cvtColor(frame, cv2.COLOR_BGR2HSV)
+    white = ((hsv[:, :, 1] < 65) & (hsv[:, :, 2] > 185)).astype(np.uint8)
+    bounds = _card_bounds(white, 1.2, 2.0)
+    left, top, ref_width, ref_height = 317, 120, 1292, 848
+    if bounds is None:
+        # Bright scenery can connect to the rim. Opening removes the thin rim
+        # and leaves the wider white panel containing the six settings rows.
+        size = 2 * round(frame.shape[0] * .015) + 1
+        kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (size, size))
+        panel = cv2.morphologyEx(white, cv2.MORPH_OPEN, kernel)
+        bounds = _card_bounds(panel, 1.7, 2.3)
+        if bounds is None:
+            return None
+        left, top, ref_width, ref_height = 353, 313, 1217, 617
+
+    x, y, width, height = bounds
+    sx, sy = ref_width / width, ref_height / height
+    matrix = np.float32([[sx, 0, left - x * sx], [0, sy, top - y * sy]])
+    # Warp the full frame so the banner below the card follows the alignment.
+    return cv2.warpAffine(frame, matrix, (1920, 1080))
 
 
 class MatchSettingsDetector:
