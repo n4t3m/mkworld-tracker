@@ -1,5 +1,7 @@
 from concurrent.futures import Future
+from pathlib import Path
 
+import cv2
 import numpy as np
 
 from mktracker.review_playback import ReviewPlaybackRunner
@@ -79,3 +81,22 @@ def test_simultaneous_completed_frames_are_published_in_order():
     assert [runner.poll()[1] for _ in range(4)] == [1, 2, 3, 4]
     assert runner.poll() is None
     runner.close()
+
+
+def test_spawned_worker_reads_current_hud_after_changing_directories(tmp_path, monkeypatch):
+    image = Path(__file__).parent / "fixtures" / "hud_position" / "sep-105.png"
+    visible = np.zeros((1080, 1920, 3), np.uint8)
+    visible[810:, 1574:] = cv2.imread(str(image))
+    hidden = np.zeros_like(visible)
+    monkeypatch.chdir(tmp_path)
+    runner = ReviewPlaybackRunner()
+    try:
+        for frame, seconds, expected in ((visible, 1.25, 1), (hidden, 2.5, None)):
+            assert runner.submit(frame, seconds)
+            runner._pending[0][3].result(timeout=30)
+            rendered, timestamp, hud = runner.poll()
+            assert rendered is frame
+            assert timestamp == seconds
+            assert hud == (expected, None, None, None, None)
+    finally:
+        runner.close()

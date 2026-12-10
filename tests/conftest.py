@@ -197,8 +197,23 @@ def block_external_http():
 
 
 @pytest.fixture
-def wait_for_review_frame():
+def review_clock(monkeypatch):
+    now = [100.0]
+    # Patch MainWindow's reference without changing the standard library clock.
+    monkeypatch.setattr("mktracker.ui.main_window.time", SimpleNamespace(monotonic=lambda: now[0]))
+    return now
+
+
+@pytest.fixture
+def wait_for_review_frame(monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
     from PySide6.QtCore import QEventLoop, QTimer
+    from mktracker.review_playback import ReviewPlaybackRunner
+
+    # The UI still uses real background HUD reads. Spawn is tested separately
+    # so interpreter startup does not consume the UI's frame deadline.
+    monkeypatch.setattr("mktracker.ui.main_window.ReviewPlaybackRunner",
+                        lambda: ReviewPlaybackRunner(executor=ThreadPoolExecutor(max_workers=1)))
 
     def wait(window, seconds):
         # Use the application's event loop rather than starving worker threads
@@ -207,7 +222,7 @@ def wait_for_review_frame():
         timer = QTimer()
         def poll():
             window._update_frame()
-            if window._review_seconds >= seconds - .11:
+            if window._paused or window._review_seconds >= seconds - .11:
                 loop.quit()
         timer.timeout.connect(poll)
         timer.start(10)
@@ -218,7 +233,7 @@ def wait_for_review_frame():
         loop.exec()
         timer.stop()
         timeout.stop()
-        assert window._review_seconds == pytest.approx(seconds, abs=.11)
+        assert window._review_seconds == pytest.approx(seconds, abs=.11), window.statusBar().currentMessage()
     return wait
 
 
