@@ -26,7 +26,9 @@ def main() -> None:
     args = parser.parse_args()
     expected = MatchSettings("150cc", "Two Teams", "Normal", "No COM", 12, "10 seconds")
     positives = {"match_settings/12p-first-frame.jpg",
-                 "match_settings/12p-capture-leading-digit.png"}
+                 "match_settings/12p-capture-leading-digit.png",
+                 "match_settings/12p-capture-bright-sky.jpg",
+                 "match_settings/12p-vod-sep21-bright-sky.jpg"}
     reader = NameModelReader()
     if not reader.available():
         parser.error("Configure the local dark OCR checkpoint before auditing")
@@ -72,7 +74,7 @@ def main() -> None:
         reader.close()
     report = {"image_count": len(paths), "counts": dict(counts),
               "elapsed_seconds": round(time.monotonic() - start, 2),
-              "label_scope": "Two known rules images; other images are expected non-rules. "
+              "label_scope": f"{len(positives)} known rules images; other images are expected non-rules. "
                              "Review any unexpected detections before changing labels.",
               "results": rows}
     args.output.parent.mkdir(parents=True, exist_ok=True)

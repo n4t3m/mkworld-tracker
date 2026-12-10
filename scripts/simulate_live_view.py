@@ -41,6 +41,8 @@ def main(*, capture_webhook=None) -> None:
     parser.add_argument("source", type=Path)
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--manual-start-if-needed", action="store_true")
+    parser.add_argument("--expect-rules", type=Path,
+                        help="Check automatic startup against a JSON object of all six rules or null; stop after the probe")
     parser.add_argument("--scan-without-rules", action="store_true",
                         help="Keep looking for a rules screen through the end of the recording")
     parser.add_argument("--probe-seconds", type=float, default=75.)
@@ -49,6 +51,22 @@ def main(*, capture_webhook=None) -> None:
     parser.add_argument("--expected-races", type=int, default=12)
     parser.add_argument("--worker-timeout-seconds", type=float, default=600.)
     args = parser.parse_args()
+    if args.expect_rules is not None:
+        if args.manual_start_if_needed or args.scan_without_rules:
+            parser.error("--expect-rules uses only the automatic-start probe")
+        try:
+            expected_rules = json.loads(args.expect_rules.read_text(encoding="utf-8-sig"))
+            if expected_rules is not None:
+                fields = dataclasses.fields(MatchSettings)
+                if not isinstance(expected_rules, dict) or expected_rules.keys() != {f.name for f in fields}:
+                    raise ValueError("Expected all six MatchSettings fields or null")
+                if any(type(expected_rules[f.name]) is not (int if f.name == "race_count" else str)
+                       for f in fields):
+                    raise ValueError("Use an integer race_count and strings for the other rules")
+        except (OSError, ValueError) as error:
+            parser.error(str(error))
+        if not live.NameModelReader.available():
+            parser.error("Configure the local dark OCR checkpoint before checking rules")
     args.source, args.output = args.source.resolve(), args.output.resolve()
     args.output.mkdir(parents=True, exist_ok=True)
     logging.basicConfig(level=logging.INFO,
@@ -175,6 +193,20 @@ def main(*, capture_webhook=None) -> None:
     automatic = {"sampled_through_seconds": clock.seconds,
                  "settings_detected": dataclasses.asdict(machine.match_settings) if machine.match_settings else None,
                  "state": machine.state.name}
+    if args.expect_rules is not None:
+        assert machine._name_model is not None
+        ocr_failed = machine._name_model.disabled
+        observed = automatic["settings_detected"]
+        passed = updates > 0 and observed == expected_rules and not ocr_failed
+        report = {"source": str(args.source), "passed": passed, "ocr_failed": ocr_failed,
+                  "expected_rules": expected_rules, "replayed_from_seconds": first_frame / fps,
+                  "automatic_probe": automatic, "updates": updates}
+        (args.output / "rules.json").write_text(json.dumps(report, indent=2), encoding="utf-8")
+        cap.release()
+        event_file.close()
+        machine.close()
+        print(json.dumps(report), flush=True)
+        raise SystemExit(0 if passed else 1)
     bootstrap = "automatic"
     if machine.match_settings is None and args.scan_without_rules and not args.manual_start_if_needed:
         bootstrap = "no rules in initial probe; continued automatic detection"

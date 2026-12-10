@@ -467,9 +467,10 @@ The configured checkpoints also read course selections, room settings, live
 player lists, and final-standings names and scores. Yellow and green match
 standings use the colored checkpoint when available.
 Room rules detection locates the white settings card before cropping its values
-and confirmation banner. This accommodates capture offsets, resizing, and modest
-padding without a recording-specific crop. Tests cover two real 12-race cards
-and transformed copies; other rule-card layouts still need captured examples.
+and confirmation banner. When bright scenery merges with the card rim, the
+detector aligns to the white panel containing the settings rows. Tests cover
+four confirmed 12-race cards, a card after the banner disappears, and variants
+with resizing, padding, and compression.
 Video Review can also start a race from the trained model's read of the
 countdown course card when the recording cuts away before the map preview.
 The card must match a known course; its timestamp is treated as a sampled
@@ -565,6 +566,22 @@ the recording through the Live View tracking runner and checks the saved match,
 then analyzes it in Video Review and checks the cached race timeline and direct
 seeks. Fixed detection replies keep the test independent of OCR hardware and
 installed checkpoints.
+
+To check automatic Live View startup with the local OCR checkpoint, run the
+rules probe against the sample recordings `2026-09-07 13-13-34.mp4` and
+`2026-09-21 18-09-47.mp4`. The Sep. 7 recording opens on the rules card, and the
+Sep. 21 confirmation appears around 0:20. Both have the same six settings.
+Run the command once per recording, using a separate output directory each time.
+
+```bash
+uv run --locked python scripts/simulate_live_view.py "/local/2026-09-21 18-09-47.mp4" --expect-rules tests/fixtures/match_settings/two-team-12-races.json --output analysis/sep21-rules
+```
+
+The probe uses Live View's 0.5-second sampling cadence and fails on a missing
+confirmation or any incorrect field. It never advances with manual defaults.
+For an interval with no confirmation, use a JSON file containing `null`.
+Use `--start-seconds` and `--probe-seconds` to select the interval when the
+card appears later. Discord and Gemini delivery are disabled.
 
 For real footage, keep the recording outside the repository and label a
 known match yourself. Use a recording that shows the room rules, course
